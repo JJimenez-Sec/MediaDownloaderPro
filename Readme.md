@@ -1,6 +1,6 @@
 # Media Downloader Pro 🚀
 
-Descargador de vídeo y audio con interfaz moderna (modo oscuro) para **Windows** y **macOS (Apple Silicon)**, basado en [yt-dlp](https://github.com/yt-dlp/yt-dlp), [ffmpeg](https://ffmpeg.org) y [spotdl](https://github.com/spotDL/spotify-downloader). Además conserva los scripts de terminal originales (v1.2) para Windows, macOS y Linux.
+Descargador de vídeo y audio con interfaz moderna (modo oscuro) para **Windows** y **macOS (Apple Silicon)**, basado en [yt-dlp](https://github.com/yt-dlp/yt-dlp), [ffmpeg](https://ffmpeg.org) y [spotdl](https://github.com/spotDL/spotify-downloader).
 
 Desarrollado por **@JJimenez-Sec**.
 
@@ -54,7 +54,6 @@ cd app && python -m unittest discover -s tests -v
 │   ├── installer/        # script de Inno Setup
 │   ├── build_exe.bat     # Windows
 │   └── build_pkg.sh      # macOS arm64
-├── Windows/ Mac/ Linux/  # scripts de terminal originales (v1.2)
 └── .github/workflows/    # CI y releases
 ```
 
