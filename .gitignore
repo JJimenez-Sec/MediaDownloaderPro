@@ -1,0 +1,14 @@
+.venv/
+__pycache__/
+*.pyc
+app/build/
+app/dist/
+app/*.spec
+app/assets/icon.ico
+app/assets/icon.icns
+app/bin/
+app/logs/
+app/config.json
+app/history.json
+*.part
+.DS_Store

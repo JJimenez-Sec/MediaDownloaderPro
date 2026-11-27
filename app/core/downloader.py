@@ -1,0 +1,438 @@
+"""Detección de motor, análisis de formatos y ejecución de descargas."""
+from __future__ import annotations
+
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import threading
+import urllib.request
+from dataclasses import dataclass, field
+from typing import Callable, Optional
+from urllib.parse import urlparse
+
+from .dependencies import UA, env_with_bin, find_tool
+
+ENGINE_YTDLP = "yt-dlp"
+ENGINE_SPOTDL = "spotdl"
+
+AUDIO_FORMATS = ["MP3", "FLAC", "M4A", "OPUS", "WAV"]
+THUMB_FORMATS = ("mp3", "m4a", "flac")      # formatos que admiten carátula incrustada
+BROWSERS = ["", "chrome", "firefox", "edge", "brave", "opera", "vivaldi", "safari"]
+CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
+
+
+class DownloadError(Exception):
+    """Error legible para el usuario."""
+
+
+class DownloadCancelled(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- URL / motor
+def is_valid_url(url: str) -> bool:
+    url = url.strip()
+    try:
+        p = urlparse(url)
+    except ValueError:
+        return False
+    return p.scheme in ("http", "https") and bool(p.netloc) and "." in p.netloc and " " not in url
+
+
+def detect_engine(url: str) -> Optional[str]:
+    """None si la URL no es válida."""
+    url = url.strip()
+    if not is_valid_url(url):
+        return None
+    host = urlparse(url).netloc.lower().split(":")[0]
+    if host == "open.spotify.com" or host.endswith(".spotify.com") or host == "spotify.link":
+        return ENGINE_SPOTDL
+    return ENGINE_YTDLP
+
+
+def fetch_bytes(url: str, timeout: int = 10, limit: int = 3_000_000) -> bytes:
+    req = urllib.request.Request(url, headers=UA)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read(limit)
+
+
+# --------------------------------------------------------------------- análisis
+@dataclass
+class QualityOption:
+    label: str
+    selector: str          # -f para video; vacío para audio
+
+
+@dataclass
+class MediaInfo:
+    title: str = ""
+    uploader: str = ""
+    duration: int = 0
+    is_playlist: bool = False
+    playlist_count: int = 0
+    thumbnail: str = ""
+    video_options: list[QualityOption] = field(default_factory=list)
+    audio_best: str = ""    # descripción de la mejor pista de audio
+
+    def summary(self) -> str:
+        parts = [self.title or "(sin título)"]
+        if self.uploader:
+            parts.append(self.uploader)
+        if self.duration:
+            m, s = divmod(int(self.duration), 60)
+            h, m = divmod(m, 60)
+            parts.append(f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}")
+        if self.is_playlist:
+            parts.append(f"lista de {self.playlist_count or '?'} elementos")
+        return "  ·  ".join(parts)
+
+
+def _classify_error(text: str) -> str:
+    low = text.lower()
+    if any(k in low for k in ("getaddrinfo", "temporary failure in name", "network is unreachable",
+                              "timed out", "connection", "urlopen error", "unable to download webpage")):
+        return "Sin conexión a Internet o el sitio no responde."
+    if "unsupported url" in low:
+        return "URL no soportada por yt-dlp."
+    if "429" in low or "too many requests" in low:
+        return "Demasiadas peticiones (HTTP 429). Espera un rato o usa cookies del navegador."
+    if any(k in low for k in ("private video", "sign in", "login required", "confirm your age")):
+        return "El contenido es privado o requiere iniciar sesión (prueba las cookies del navegador en Ajustes)."
+    if "video unavailable" in low or "not available" in low:
+        return "El contenido no está disponible."
+    if "ffmpeg" in low and ("not found" in low or "not installed" in low):
+        return "No se encuentra ffmpeg."
+    if "permission denied" in low or "access is denied" in low:
+        return "Sin permisos para escribir en la carpeta de destino."
+    last = [ln for ln in text.strip().splitlines() if ln.strip()]
+    return last[-1][:300] if last else "Error desconocido."
+
+
+def analyze(url: str, cookies_browser: str = "") -> MediaInfo:
+    ytdlp = find_tool("yt-dlp")
+    if not ytdlp:
+        raise DownloadError("yt-dlp no está disponible.")
+    cmd = [ytdlp, "-J", "--no-warnings", "--playlist-items", "1", "--encoding", "utf-8"]
+    if cookies_browser:
+        cmd += ["--cookies-from-browser", cookies_browser]
+    cmd.append(url)
+    try:
+        proc = subprocess.run(cmd, capture_output=True, timeout=120, env=env_with_bin(),
+                              creationflags=CREATE_NO_WINDOW, encoding="utf-8", errors="replace")
+    except subprocess.TimeoutExpired as exc:
+        raise DownloadError("Tiempo de espera agotado al analizar la URL.") from exc
+    except OSError as exc:
+        raise DownloadError(f"No se pudo ejecutar yt-dlp: {exc}") from exc
+    if proc.returncode != 0:
+        raise DownloadError(_classify_error(proc.stderr or proc.stdout))
+    try:
+        data = json.loads(proc.stdout)
+    except ValueError as exc:
+        raise DownloadError("Respuesta de yt-dlp no válida.") from exc
+    return parse_info(data)
+
+
+def parse_info(data: dict) -> MediaInfo:
+    info = MediaInfo()
+    if data.get("_type") == "playlist":
+        info.is_playlist = True
+        info.playlist_count = data.get("playlist_count") or len(data.get("entries") or [])
+        info.title = data.get("title") or ""
+        entries = [e for e in (data.get("entries") or []) if e]
+        item = entries[0] if entries else {}
+    else:
+        item = data
+        info.title = data.get("title") or ""
+    info.uploader = item.get("uploader") or item.get("channel") or data.get("uploader") or ""
+    info.duration = int(item.get("duration") or 0)
+    info.thumbnail = item.get("thumbnail") or data.get("thumbnail") or ""
+    if info.is_playlist and not info.title:
+        info.title = item.get("title") or ""
+    formats = item.get("formats") or []
+    info.video_options = _video_options(formats)
+    info.audio_best = _best_audio(formats)
+    return info
+
+
+def _codec_name(vcodec: str) -> str:
+    v = (vcodec or "").lower()
+    for key, name in (("av01", "AV1"), ("vp09", "VP9"), ("vp9", "VP9"), ("avc1", "H.264"),
+                      ("h264", "H.264"), ("hev", "H.265"), ("hvc", "H.265")):
+        if v.startswith(key):
+            return name
+    return v.split(".")[0].upper() or "?"
+
+
+def _video_options(formats: list[dict]) -> list[QualityOption]:
+    by_height: dict[int, dict] = {}
+    for f in formats:
+        if (f.get("vcodec") or "none") == "none" or not f.get("height"):
+            continue
+        h = int(f["height"])
+        score = (float(f.get("fps") or 0), float(f.get("tbr") or 0))
+        cur = by_height.get(h)
+        if cur is None or score > cur["score"]:
+            by_height[h] = {"score": score, "fmt": f}
+    options: list[QualityOption] = []
+    for i, h in enumerate(sorted(by_height, reverse=True)):
+        f = by_height[h]["fmt"]
+        fps = int(round(f.get("fps") or 0))
+        label = f"{h}p · {_codec_name(f.get('vcodec'))}"
+        if fps:
+            label += f" · {fps} fps"
+        if i == 0:
+            label = "★ Máxima: " + label
+            selector = "bestvideo+bestaudio/best"          # igual que el .bat original
+        else:
+            selector = f"bestvideo[height<={h}]+bestaudio/best[height<={h}]"
+        options.append(QualityOption(label, selector))
+    if not options:
+        options.append(QualityOption("★ Máxima disponible", "bestvideo+bestaudio/best"))
+    return options
+
+
+def _best_audio(formats: list[dict]) -> str:
+    best = None
+    for f in formats:
+        if (f.get("acodec") or "none") == "none" or (f.get("vcodec") or "none") != "none":
+            continue
+        abr = float(f.get("abr") or f.get("tbr") or 0)
+        if best is None or abr > best[0]:
+            best = (abr, f)
+    if not best:
+        return "Mejor audio disponible"
+    abr, f = best
+    codec = (f.get("acodec") or "").split(".")[0].upper()
+    return f"{int(abr)} kbps · {codec}" if abr else codec
+
+
+# -------------------------------------------------------------------- peticiones
+@dataclass
+class DownloadRequest:
+    url: str
+    engine: str
+    mode: str                 # "Video" | "Audio"
+    out_dir: str
+    video_selector: str = "bestvideo+bestaudio/best"
+    audio_format: str = "MP3"
+    audio_quality: str = "max"        # "max" | "192" | "128"
+    subs_mode: str = "none"           # none | embed | srt
+    sub_langs: str = "es.*,en.*"
+    embed_thumbnail: bool = True
+    cookies_browser: str = ""
+    rate_limit: str = ""
+    template: str = "%(title)s.%(ext)s"
+    playlist_mode: str = "single"     # single | all
+    playlist_items: str = ""
+    trim_start: str = ""
+    trim_end: str = ""
+
+
+_TIME_RE = re.compile(r"^(\d+:)?\d{1,2}:\d{2}(\.\d+)?$|^\d+(\.\d+)?$")
+_RATE_RE = re.compile(r"^\d+(\.\d+)?[KkMmGg]?$")
+_ITEMS_RE = re.compile(r"^[\d,\-: ]+$")
+
+
+def validate_request(r: DownloadRequest) -> Optional[str]:
+    """Devuelve un mensaje de error o None si la petición es válida."""
+    if not is_valid_url(r.url):
+        return "URL no válida."
+    for label, v in (("inicio", r.trim_start), ("fin", r.trim_end)):
+        if v and not _TIME_RE.match(v):
+            return f"Tiempo de {label} no válido (usa mm:ss, hh:mm:ss o segundos)."
+    if r.rate_limit and not _RATE_RE.match(r.rate_limit):
+        return "Límite de velocidad no válido (ej. 500K, 2M)."
+    if r.playlist_items and not _ITEMS_RE.match(r.playlist_items):
+        return "Elementos de lista no válidos (ej. 1-5,8)."
+    if ".." in r.template or os.path.isabs(r.template):
+        return "La plantilla de nombre no puede ser una ruta absoluta ni contener '..'."
+    return None
+
+
+def build_ytdlp_cmd(r: DownloadRequest, exe: str, ffmpeg: Optional[str]) -> list[str]:
+    template = r.template.strip() or "%(title)s.%(ext)s"
+    if "%(ext)s" not in template:
+        template += ".%(ext)s"
+    cmd = [exe, "--newline", "--color", "never", "--encoding", "utf-8",
+           "--retries", "10", "--fragment-retries", "10", "--concurrent-fragments", "4",
+           "--progress-template",
+           "download:[PROG]%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s",
+           "-o", os.path.join(r.out_dir, template)]
+    if ffmpeg:
+        cmd += ["--ffmpeg-location", ffmpeg]
+    cmd.append("--no-playlist" if r.playlist_mode == "single" else "--yes-playlist")
+    if r.playlist_mode == "all" and r.playlist_items:
+        cmd += ["--playlist-items", r.playlist_items.replace(" ", "")]
+    if r.cookies_browser:
+        cmd += ["--cookies-from-browser", r.cookies_browser]
+    if r.rate_limit:
+        cmd += ["-r", r.rate_limit]
+    if r.trim_start or r.trim_end:
+        cmd += ["--download-sections", f"*{r.trim_start or '0'}-{r.trim_end or 'inf'}",
+                "--force-keyframes-at-cuts"]
+
+    if r.mode == "Video":
+        cmd += ["-f", r.video_selector, "--merge-output-format", "mp4",
+                "--embed-metadata", "--embed-chapters"]
+        if r.subs_mode in ("embed", "srt") and r.sub_langs:
+            cmd += ["--write-subs", "--write-auto-subs", "--sub-langs", r.sub_langs]
+            cmd += ["--embed-subs"] if r.subs_mode == "embed" else ["--convert-subs", "srt"]
+        if r.embed_thumbnail:
+            cmd += ["--embed-thumbnail", "--convert-thumbnails", "jpg"]
+    else:
+        fmt = r.audio_format.lower()
+        q = {"max": "0", "192": "192K", "128": "128K"}.get(r.audio_quality, "0")
+        cmd += ["-x", "--audio-format", fmt, "--audio-quality", q, "--embed-metadata"]
+        if r.embed_thumbnail and fmt in THUMB_FORMATS:
+            cmd += ["--embed-thumbnail", "--convert-thumbnails", "jpg"]
+    cmd.append(r.url)
+    return cmd
+
+
+def build_spotdl_cmd(r: DownloadRequest, exe: str, ffmpeg: Optional[str]) -> list[str]:
+    fmt = r.audio_format.lower()
+    cmd = [exe, "download", r.url, "--output",
+           os.path.join(r.out_dir, "{artists} - {title}.{output-ext}"), "--format", fmt]
+    if fmt in ("mp3", "m4a", "opus"):
+        cmd += ["--bitrate", {"max": "320k", "192": "192k", "128": "128k"}.get(r.audio_quality, "320k")]
+    if ffmpeg:
+        cmd += ["--ffmpeg", ffmpeg]
+    return cmd
+
+
+# -------------------------------------------------------------------- descarga
+ProgressFn = Callable[[Optional[float], str], None]   # porcentaje 0-100 o None (indeterminado), texto
+
+_PROG_RE = re.compile(r"\[PROG\]\s*([\d.]+)%\|([^|]*)\|(.*)")
+_ITEM_RE = re.compile(r"Downloading item (\d+) of (\d+)")
+_PCT_RE = re.compile(r"(\d{1,3})%")
+_FILE_RES = [
+    re.compile(r"^\[download\] Destination: (.+)$"),
+    re.compile(r'^\[Merger\] Merging formats into "(.+)"$'),
+    re.compile(r"^\[ExtractAudio\] Destination: (.+)$"),
+    re.compile(r"^\[download\] (.+) has already been downloaded"),
+    re.compile(r"^\[VideoConvertor\] Converting video from \w+ to \w+; Destination: (.+)$"),
+]
+_SKIP_EXT = (".vtt", ".srt", ".ass", ".jpg", ".jpeg", ".png", ".webp", ".part", ".json",
+             ".ytdl", ".description")
+
+
+def extract_filepath(line: str) -> Optional[str]:
+    for rx in _FILE_RES:
+        m = rx.match(line)
+        if m:
+            p = m.group(1).strip()
+            return None if p.lower().endswith(_SKIP_EXT) else p
+    return None
+
+
+class Downloader:
+    def __init__(self) -> None:
+        self._proc: Optional[subprocess.Popen] = None
+        self._cancelled = threading.Event()
+        self._lock = threading.Lock()
+
+    def cancel(self) -> None:
+        self._cancelled.set()
+        with self._lock:
+            proc = self._proc
+        if proc and proc.poll() is None:
+            # mata también a ffmpeg y otros procesos hijos
+            if sys.platform == "win32":
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                               capture_output=True, creationflags=CREATE_NO_WINDOW)
+            else:
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    proc.kill()
+
+    def run(self, r: DownloadRequest, on_progress: ProgressFn,
+            on_log: Callable[[str], None]) -> str:
+        """Ejecuta la descarga (bloqueante). Devuelve la ruta del archivo final si se conoce."""
+        self._cancelled.clear()
+        err = validate_request(r)
+        if err:
+            raise DownloadError(err)
+        try:
+            os.makedirs(r.out_dir, exist_ok=True)
+        except OSError as exc:
+            raise DownloadError(f"No se puede crear/escribir en la carpeta de destino: {exc}") from exc
+        ffmpeg = find_tool("ffmpeg")
+        if not ffmpeg:
+            raise DownloadError("ffmpeg no está disponible.")
+        exe = find_tool(r.engine)
+        if not exe:
+            raise DownloadError(f"{r.engine} no está disponible.")
+
+        cmd = build_ytdlp_cmd(r, exe, ffmpeg) if r.engine == ENGINE_YTDLP else build_spotdl_cmd(r, exe, ffmpeg)
+        on_log("$ " + subprocess.list2cmdline(cmd))
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    stdin=subprocess.DEVNULL, env=env_with_bin(),
+                                    creationflags=CREATE_NO_WINDOW, encoding="utf-8",
+                                    errors="replace", bufsize=1,
+                                    start_new_session=(sys.platform != "win32"))
+        except OSError as exc:
+            raise DownloadError(f"No se pudo iniciar el proceso: {exc}") from exc
+        with self._lock:
+            self._proc = proc
+
+        tail: list[str] = []
+        item_txt = ""
+        done_tracks = 0
+        filepath = ""
+        assert proc.stdout is not None
+        try:
+            for raw in proc.stdout:
+                line = raw.rstrip()
+                if not line:
+                    continue
+                if r.engine == ENGINE_YTDLP:
+                    m = _PROG_RE.search(line)
+                    if m:     # las líneas de progreso no se vuelcan a la consola
+                        pct = float(m.group(1))
+                        speed, eta = m.group(2).strip(), m.group(3).strip()
+                        on_progress(pct, f"{item_txt}{pct:.1f}%  ·  {speed}  ·  ETA {eta}")
+                        continue
+                on_log(line)
+                tail.append(line)
+                tail = tail[-30:]
+                if r.engine == ENGINE_YTDLP:
+                    fp = extract_filepath(line)
+                    if fp:
+                        filepath = fp
+                    mi = _ITEM_RE.search(line)
+                    if mi:
+                        item_txt = f"[{mi.group(1)}/{mi.group(2)}] "
+                    elif line.startswith(("[Merger]", "[ExtractAudio]", "[VideoConvertor]", "[Metadata]",
+                                          "[EmbedThumbnail]", "[EmbedSubtitle]", "[FixupM3u8]")):
+                        on_progress(None, f"{item_txt}Procesando con ffmpeg…")
+                else:
+                    if line.startswith("Downloaded"):
+                        done_tracks += 1
+                        on_progress(None, f"spotdl: {done_tracks} canción(es) descargada(s)")
+                    else:
+                        mp = _PCT_RE.search(line)
+                        if mp:
+                            on_progress(float(mp.group(1)), f"{mp.group(1)}%")
+                        else:
+                            on_progress(None, "spotdl: procesando…")
+            code = proc.wait()
+        finally:
+            with self._lock:
+                self._proc = None
+            if proc.poll() is None:
+                proc.kill()
+
+        if self._cancelled.is_set():
+            raise DownloadCancelled()
+        if code != 0:
+            raise DownloadError(_classify_error("\n".join(tail)))
+        if r.engine == ENGINE_SPOTDL and done_tracks == 0 and any(
+                "error" in t.lower() or "lookuperror" in t.lower() for t in tail):
+            raise DownloadError(_classify_error("\n".join(tail)))
+        return filepath

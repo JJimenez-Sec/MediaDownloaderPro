@@ -1,0 +1,61 @@
+name: Release
+
+# Al subir una etiqueta (git tag v2.1.0 && git push --tags) compila Windows y macOS
+# y publica los binarios en una GitHub Release.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - run: python tools/make_icon.py
+      - run: pyinstaller --noconfirm --clean --onefile --windowed --name MediaDownloaderPro --icon assets/icon.ico --add-data "assets;assets" --collect-all customtkinter main.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-exe
+          path: app/dist/MediaDownloaderPro.exe
+
+  macos:
+    runs-on: macos-14   # Apple Silicon
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: chmod +x build_pkg.sh && ./build_pkg.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-pkg
+          path: app/dist/*.pkg
+
+  publish:
+    needs: [windows, macos]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            artifacts/windows-exe/MediaDownloaderPro.exe
+            artifacts/macos-pkg/*.pkg
