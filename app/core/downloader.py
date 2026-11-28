@@ -19,6 +19,8 @@ ENGINE_YTDLP = "yt-dlp"
 ENGINE_SPOTDL = "spotdl"
 
 AUDIO_FORMATS = ["MP3", "FLAC", "M4A", "OPUS", "WAV"]
+AUDIO_FORMATS_LOSSY = ["MP3", "OPUS", "M4A"]
+AUDIO_FORMATS_LOSSLESS = ["FLAC", "WAV", "MP3", "OPUS", "M4A"]
 THUMB_FORMATS = ("mp3", "m4a", "flac")      # formatos que admiten carátula incrustada
 BROWSERS = ["", "chrome", "firefox", "edge", "brave", "opera", "vivaldi", "safari"]
 CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
@@ -75,6 +77,8 @@ class MediaInfo:
     playlist_count: int = 0
     thumbnail: str = ""
     video_options: list[QualityOption] = field(default_factory=list)
+    audio_options: list[QualityOption] = field(default_factory=list)
+    audio_is_lossless: bool = False
     audio_best: str = ""    # descripción de la mejor pista de audio
 
     def summary(self) -> str:
@@ -153,6 +157,7 @@ def parse_info(data: dict) -> MediaInfo:
         info.title = item.get("title") or ""
     formats = item.get("formats") or []
     info.video_options = _video_options(formats)
+    info.audio_options, info.audio_is_lossless = _audio_options(formats)
     info.audio_best = _best_audio(formats)
     return info
 
@@ -194,19 +199,98 @@ def _video_options(formats: list[dict]) -> list[QualityOption]:
     return options
 
 
-def _best_audio(formats: list[dict]) -> str:
-    best = None
+def _audio_codec_info(acodec: str, ext: str = "") -> tuple[str, int, bool]:
+    """Devuelve (nombre_visible, prioridad_códec, es_lossless)."""
+    a = (acodec or "").lower()
+    e = (ext or "").lower()
+    if a.startswith("flac") or e == "flac":
+        return "FLAC", 5, True
+    if a.startswith("alac") or e == "alac":
+        return "ALAC", 5, True
+    if a.startswith(("pcm", "wav")) or e == "wav":
+        return "WAV", 5, True
+    if a.startswith("aiff") or e == "aiff":
+        return "AIFF", 5, True
+    if a.startswith(("ape", "wavpack", "wv")) or e in ("ape", "wv"):
+        return (a.split(".")[0] or e).upper(), 5, True
+    if a.startswith("opus"):
+        return "OPUS", 4, False
+    if a.startswith("vorbis"):
+        return "OGG", 3, False
+    if a.startswith(("mp4a", "aac")):
+        return "AAC", 3, False
+    if a.startswith("mp3"):
+        return "MP3", 2, False
+    return (a.split(".")[0].upper() or e.upper() or "AUDIO"), 1, False
+
+
+def _audio_score(fmt: dict) -> tuple[int, float, int, int, float]:
+    name, rank, lossless = _audio_codec_info(fmt.get("acodec") or "", fmt.get("ext") or "")
+    abr = float(fmt.get("abr") or fmt.get("tbr") or 0)
+    asr = int(fmt.get("asr") or 0)
+    # Opus 125-128 kbps ofrece mayor ancho de banda/calidad que AAC ~129 kbps (como elige yt-dlp)
+    eff = abr * (1.25 if name == "OPUS" else 1.0)
+    return (1 if lossless else 0, eff, rank, asr, abr)
+
+
+def _format_asr(asr: int) -> str:
+    if not asr:
+        return ""
+    khz = asr / 1000.0
+    return f"{int(khz)} kHz" if khz.is_integer() else f"{khz:.1f} kHz"
+
+
+def _audio_options(formats: list[dict]) -> tuple[list[QualityOption], bool]:
+    """Lista las pistas de audio reales detectadas ordenadas de mayor a menor calidad."""
+    dedup: dict[tuple[str, int, int], tuple[tuple[int, float, int, int, float], dict]] = {}
+    any_lossless = False
     for f in formats:
         if (f.get("acodec") or "none") == "none" or (f.get("vcodec") or "none") != "none":
             continue
-        abr = float(f.get("abr") or f.get("tbr") or 0)
-        if best is None or abr > best[0]:
-            best = (abr, f)
-    if not best:
+        name, _rank, lossless = _audio_codec_info(f.get("acodec") or "", f.get("ext") or "")
+        any_lossless = any_lossless or lossless
+        abr = int(round(float(f.get("abr") or f.get("tbr") or 0)))
+        asr = int(f.get("asr") or 0)
+        key = (name, abr, asr)
+        score = _audio_score(f)
+        cur = dedup.get(key)
+        if cur is None or score > cur[0]:
+            dedup[key] = (score, f)
+
+    if not dedup:
+        return [QualityOption("★ Máxima disponible", "bestaudio/best")], False
+
+    ranked = sorted(dedup.values(), key=lambda x: x[0], reverse=True)
+    options: list[QualityOption] = []
+    for i, (score, f) in enumerate(ranked):
+        name, _rank, lossless = _audio_codec_info(f.get("acodec") or "", f.get("ext") or "")
+        abr = int(round(float(f.get("abr") or f.get("tbr") or 0)))
+        asr_txt = _format_asr(int(f.get("asr") or 0))
+        parts = ["Lossless" if lossless else (f"{abr} kbps" if abr else "Audio"), name]
+        if asr_txt:
+            parts.append(asr_txt)
+        label = " · ".join(parts)
+        if i == 0:
+            label = "★ Máxima: " + label
+        fmt_id = str(f.get("format_id") or "").strip()
+        selector = f"{fmt_id}/bestaudio/best" if fmt_id else "bestaudio/best"
+        options.append(QualityOption(label, selector))
+    return options, any_lossless
+
+
+def _best_audio(formats: list[dict]) -> str:
+    audio_fmts = [
+        f for f in formats
+        if (f.get("acodec") or "none") != "none" and (f.get("vcodec") or "none") == "none"
+    ]
+    if not audio_fmts:
         return "Mejor audio disponible"
-    abr, f = best
-    codec = (f.get("acodec") or "").split(".")[0].upper()
-    return f"{int(abr)} kbps · {codec}" if abr else codec
+    f = max(audio_fmts, key=_audio_score)
+    name, _rank, lossless = _audio_codec_info(f.get("acodec") or "", f.get("ext") or "")
+    abr = int(round(float(f.get("abr") or f.get("tbr") or 0)))
+    if lossless:
+        return f"Lossless · {name}"
+    return f"{abr} kbps · {name}" if abr else name
 
 
 # -------------------------------------------------------------------- peticiones
@@ -217,8 +301,9 @@ class DownloadRequest:
     mode: str                 # "Video" | "Audio"
     out_dir: str
     video_selector: str = "bestvideo+bestaudio/best"
+    audio_selector: str = "bestaudio/best"
     audio_format: str = "MP3"
-    audio_quality: str = "max"        # "max" | "192" | "128"
+    audio_quality: str = "320"        # "320" | "vbr0" | "max" | "192" | "128"
     subs_mode: str = "none"           # none | embed | srt
     sub_langs: str = "es.*,en.*"
     embed_thumbnail: bool = True
@@ -284,8 +369,13 @@ def build_ytdlp_cmd(r: DownloadRequest, exe: str, ffmpeg: Optional[str]) -> list
             cmd += ["--embed-thumbnail", "--convert-thumbnails", "jpg"]
     else:
         fmt = r.audio_format.lower()
-        q = {"max": "0", "192": "192K", "128": "128K"}.get(r.audio_quality, "0")
-        cmd += ["-x", "--audio-format", fmt, "--audio-quality", q, "--embed-metadata"]
+        if r.audio_selector:
+            cmd += ["-f", r.audio_selector]
+        cmd += ["-x", "--audio-format", fmt]
+        if fmt not in ("flac", "wav"):
+            q = {"320": "320K", "vbr0": "0", "max": "0", "192": "192K", "128": "128K"}.get(r.audio_quality, "320K")
+            cmd += ["--audio-quality", q]
+        cmd += ["--embed-metadata"]
         if r.embed_thumbnail and fmt in THUMB_FORMATS:
             cmd += ["--embed-thumbnail", "--convert-thumbnails", "jpg"]
     cmd.append(r.url)
@@ -297,7 +387,8 @@ def build_spotdl_cmd(r: DownloadRequest, exe: str, ffmpeg: Optional[str]) -> lis
     cmd = [exe, "download", r.url, "--simple-tui", "--output",
            os.path.join(r.out_dir, "{artists} - {title}.{output-ext}"), "--format", fmt]
     if fmt in ("mp3", "m4a", "opus"):
-        cmd += ["--bitrate", {"max": "320k", "192": "192k", "128": "128k"}.get(r.audio_quality, "320k")]
+        q = {"320": "320k", "vbr0": "320k", "max": "320k", "192": "192k", "128": "128k"}.get(r.audio_quality, "320k")
+        cmd += ["--bitrate", q]
     if ffmpeg:
         cmd += ["--ffmpeg", ffmpeg]
     return cmd

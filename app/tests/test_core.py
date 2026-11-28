@@ -60,6 +60,31 @@ class Formats(unittest.TestCase):
     def test_best_audio(self):
         self.assertEqual(d._best_audio(self.FORMATS), "160 kbps · OPUS")
 
+    def test_audio_options_rank_and_lossless_detection(self):
+        yt_formats = [
+            {"format_id": "140", "vcodec": "none", "acodec": "mp4a.40.2", "abr": 129, "asr": 44100},
+            {"format_id": "251", "vcodec": "none", "acodec": "opus", "abr": 125, "asr": 48000},
+            {"format_id": "249", "vcodec": "none", "acodec": "opus", "abr": 50, "asr": 48000},
+        ]
+        opts, is_lossless = d._audio_options(yt_formats)
+        self.assertFalse(is_lossless)
+        self.assertEqual(len(opts), 3)
+        self.assertIn("OPUS", opts[0].label)
+        self.assertEqual(opts[0].selector, "251/bestaudio/best")
+        self.assertIn("AAC", opts[1].label)
+        self.assertEqual(opts[1].selector, "140/bestaudio/best")
+        self.assertEqual(d._best_audio(yt_formats), "125 kbps · OPUS")
+
+        bc_formats = [
+            {"format_id": "mp3-320", "vcodec": "none", "acodec": "mp3", "abr": 320, "asr": 44100},
+            {"format_id": "flac", "vcodec": "none", "acodec": "flac", "ext": "flac", "abr": 900, "asr": 44100},
+        ]
+        opts_ll, is_ll = d._audio_options(bc_formats)
+        self.assertTrue(is_ll)
+        self.assertIn("Lossless · FLAC", opts_ll[0].label)
+        self.assertEqual(opts_ll[0].selector, "flac/bestaudio/best")
+        self.assertEqual(d._best_audio(bc_formats), "Lossless · FLAC")
+
     def test_parse_playlist(self):
         info = d.parse_info({"_type": "playlist", "title": "L", "playlist_count": 5,
                              "entries": [{"title": "v1", "duration": 65, "formats": self.FORMATS,
@@ -96,14 +121,27 @@ class Commands(unittest.TestCase):
         self.assertEqual(c[-1], "https://youtu.be/abc.def")
 
     def test_audio_and_template(self):
-        c = d.build_ytdlp_cmd(req(mode="Audio", audio_format="FLAC", template="%(title)s"), "yt-dlp", None)
+        c = d.build_ytdlp_cmd(req(mode="Audio", audio_format="FLAC", audio_selector="flac/bestaudio/best",
+                                  template="%(title)s"), "yt-dlp", None)
         self.assertIn("-x", c)
+        self.assertEqual(c[c.index("-f") + 1], "flac/bestaudio/best")
         self.assertEqual(c[c.index("--audio-format") + 1], "flac")
+        self.assertNotIn("--audio-quality", c)
         self.assertTrue(c[c.index("-o") + 1].endswith("%(title)s.%(ext)s"))   # añade la extensión
         self.assertNotIn("--ffmpeg-location", c)
         self.assertIn("--embed-thumbnail", c)
+
         c2 = d.build_ytdlp_cmd(req(mode="Audio", audio_format="WAV"), "yt-dlp", None)
         self.assertNotIn("--embed-thumbnail", c2)
+        self.assertNotIn("--audio-quality", c2)
+
+        c3 = d.build_ytdlp_cmd(req(mode="Audio", audio_format="MP3", audio_quality="320",
+                                   audio_selector="251/bestaudio/best"), "yt-dlp", None)
+        self.assertEqual(c3[c3.index("-f") + 1], "251/bestaudio/best")
+        self.assertEqual(c3[c3.index("--audio-quality") + 1], "320K")
+
+        c4 = d.build_ytdlp_cmd(req(mode="Audio", audio_format="MP3", audio_quality="vbr0"), "yt-dlp", None)
+        self.assertEqual(c4[c4.index("--audio-quality") + 1], "0")
 
     def test_playlist_items(self):
         c = d.build_ytdlp_cmd(req(playlist_mode="all", playlist_items="1-3, 5"), "yt-dlp", None)

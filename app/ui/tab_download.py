@@ -28,6 +28,8 @@ class DownloadTab(ctk.CTkFrame):
         self.engine: str | None = None
         self.info: dl.MediaInfo | None = None
         self.quality_map: dict[str, str] = {}
+        self.audio_quality_map: dict[str, str] = {}
+        self._user_picked_fmt = False
         self.token = 0
         self.debounce_id = None
         self.offered_clip = ""
@@ -102,15 +104,18 @@ class DownloadTab(ctk.CTkFrame):
         self.mode_btn.pack(side="left")
 
         self.fmt_menu = ctk.CTkOptionMenu(
-            mode_row, values=dl.AUDIO_FORMATS, width=96, height=30, corner_radius=8,
+            mode_row, values=dl.AUDIO_FORMATS_LOSSY, width=96, height=30, corner_radius=8,
             fg_color=SURFACE, button_color=SURFACE, button_hover_color=SURFACE_HOVER,
-            text_color=TEXT, font=ui_font(12), command=lambda _v: self._save())
-        self.fmt_menu.set(cfg.get("audio_format", "MP3"))
+            text_color=TEXT, font=ui_font(12), command=self._fmt_changed)
+        saved_fmt = cfg.get("audio_format", "MP3")
+        self.fmt_menu.set(saved_fmt if saved_fmt in dl.AUDIO_FORMATS_LOSSY else "MP3")
         self.aq_menu = ctk.CTkOptionMenu(
-            mode_row, values=["Máxima (320k / VBR 0)", "192 kbps", "128 kbps"],
-            width=185, height=30, corner_radius=8, fg_color=SURFACE,
+            mode_row, values=["320 kbps (CBR)", "VBR 0 (~256 kbps)", "192 kbps", "128 kbps"],
+            width=165, height=30, corner_radius=8, fg_color=SURFACE,
             button_color=SURFACE, button_hover_color=SURFACE_HOVER,
             text_color=TEXT, font=ui_font(12))
+        self.lossless_lbl = ctk.CTkLabel(mode_row, text="Sin pérdida (lossless)",
+                                         text_color=MUTED, font=ui_font(12))
         self.mp4_lbl = ctk.CTkLabel(mode_row, text="MP4 · códec original + ffmpeg",
                                     text_color=MUTED, font=ui_font(12))
 
@@ -248,6 +253,7 @@ class DownloadTab(ctk.CTkFrame):
         url = self.url_var.get().strip()
         self.info = None
         self.analyzing = False
+        self._user_picked_fmt = False
         self.token += 1
         self.clip_frame.grid_remove()
         self._set_thumb(None)
@@ -353,26 +359,53 @@ class DownloadTab(ctk.CTkFrame):
     def _pl_changed(self, value: str) -> None:
         self.items_entry.configure(state="normal" if PLAYLIST_LABELS[value] == "all" else "disabled")
 
+    def _fmt_changed(self, value: str) -> None:
+        self._user_picked_fmt = True
+        self._sync_audio_bitrate_widget(value)
+        self._save()
+
+    def _sync_audio_bitrate_widget(self, fmt: str | None = None) -> None:
+        self.aq_menu.pack_forget()
+        self.lossless_lbl.pack_forget()
+        if self.mode_btn.get() != "Audio":
+            return
+        cur = fmt or self.fmt_menu.get()
+        if cur in ("FLAC", "WAV"):
+            self.lossless_lbl.pack(side="left")
+        else:
+            self.aq_menu.pack(side="left")
+
     def _mode_changed(self, mode: str) -> None:
         spotify = self.engine == dl.ENGINE_SPOTDL
         audio = mode == "Audio"
-        for w in (self.fmt_menu, self.aq_menu, self.mp4_lbl):
+        for w in (self.fmt_menu, self.aq_menu, self.lossless_lbl, self.mp4_lbl):
             w.pack_forget()
         if audio:
+            lossless_src = bool(not spotify and self.info and self.info.audio_is_lossless)
+            allowed = dl.AUDIO_FORMATS_LOSSLESS if lossless_src else dl.AUDIO_FORMATS_LOSSY
+            self.fmt_menu.configure(values=allowed)
+            if lossless_src and not self._user_picked_fmt:
+                self.fmt_menu.set("FLAC")
+            elif self.fmt_menu.get() not in allowed:
+                self.fmt_menu.set("MP3")
             self.fmt_menu.pack(side="left", padx=(12, 6))
-            self.aq_menu.pack(side="left")
+            self._sync_audio_bitrate_widget()
+
             if spotify:
-                labels = ["★ Máxima: mejor coincidencia (hasta 320 kbps)"]
-            elif self.info:
-                labels = [f"★ Máxima: {self.info.audio_best}"]
+                opts = [dl.QualityOption("★ Máxima: mejor coincidencia (hasta 320 kbps)", "bestaudio/best")]
+            elif self.info and self.info.audio_options:
+                opts = self.info.audio_options
             else:
-                labels = ["★ Máxima disponible"]
+                opts = [dl.QualityOption("★ Máxima disponible", "bestaudio/best")]
+            self.audio_quality_map = {o.label: o.selector for o in opts}
+            labels = list(self.audio_quality_map)
             self.quality_map = {}
         else:
             self.mp4_lbl.pack(side="left", padx=(12, 0))
             opts = self.info.video_options if self.info and self.info.video_options else [
                 dl.QualityOption("★ Máxima disponible", "bestvideo+bestaudio/best")]
             self.quality_map = {o.label: o.selector for o in opts}
+            self.audio_quality_map = {}
             labels = list(self.quality_map)
         self.quality_menu.configure(values=labels)
         self.quality_menu.set(labels[0])
@@ -438,12 +471,22 @@ class DownloadTab(ctk.CTkFrame):
         c = self.app.cfg
         spotify = self.engine == dl.ENGINE_SPOTDL
         label = self.aq_menu.get()
-        aq = "192" if label.startswith("192") else "128" if label.startswith("128") else "max"
+        if label.startswith("320"):
+            aq = "320"
+        elif label.startswith("VBR"):
+            aq = "vbr0"
+        elif label.startswith("192"):
+            aq = "192"
+        elif label.startswith("128"):
+            aq = "128"
+        else:
+            aq = "320"
         playlist = PLAYLIST_LABELS[self.pl_menu.get()]
         return DownloadRequest(
             url=self.url_var.get().strip(), engine=self.engine or dl.ENGINE_YTDLP,
             mode="Audio" if spotify else self.mode_btn.get(), out_dir=self.dir_var.get(),
             video_selector=self.quality_map.get(self.quality_menu.get(), "bestvideo+bestaudio/best"),
+            audio_selector=self.audio_quality_map.get(self.quality_menu.get(), "bestaudio/best"),
             audio_format=self.fmt_menu.get(), audio_quality=aq,
             subs_mode=SUBS_LABELS[self.subs_menu.get()], sub_langs=c.get("sub_langs", "es.*,en.*"),
             embed_thumbnail=bool(self.thumb_var.get()), cookies_browser=c.get("cookies_browser", ""),

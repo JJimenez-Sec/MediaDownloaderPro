@@ -79,8 +79,11 @@ class InstallCancelled(Exception):
 def find_tool(name: str) -> Optional[str]:
     """Busca primero en bin_dir() y después en el PATH del sistema."""
     local = bin_dir() / f"{name}{EXE}"
-    if local.is_file():
-        return str(local)
+    try:
+        if local.is_file():
+            return str(local)
+    except OSError:
+        pass
     path = os.environ.get("PATH", "")
     if EXTRA_PATH:
         path += os.pathsep + EXTRA_PATH
