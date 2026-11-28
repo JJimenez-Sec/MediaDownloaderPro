@@ -8,7 +8,7 @@ AppId={{B7C1E0D4-5A0E-4C2B-9F4E-6D1F0C3A7A11}
 AppName={#AppName}
 AppVersion={#AppVersion}
 AppPublisher=JJimenez-Sec
-DefaultDirName={localappdata}\MediaDownloaderPro
+DefaultDirName={localappdata}\Programs\MediaDownloaderPro
 DefaultGroupName={#AppName}
 PrivilegesRequired=lowest
 OutputDir=..\dist
@@ -36,5 +36,5 @@ Name: "{userdesktop}\{#AppName}"; Filename: "{app}\MediaDownloaderPro.exe"; Task
 Filename: "{app}\MediaDownloaderPro.exe"; Description: "Ejecutar {#AppName}"; Flags: nowait postinstall skipifsilent
 
 [UninstallDelete]
-Type: filesandordirs; Name: "{app}\bin"
-Type: filesandordirs; Name: "{app}\logs"
+; Los datos del usuario (binarios, ajustes, historial, logs) viven en %LOCALAPPDATA%\MediaDownloaderPro
+Type: filesandordirs; Name: "{localappdata}\MediaDownloaderPro"

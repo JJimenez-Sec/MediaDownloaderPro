@@ -22,11 +22,12 @@ pyinstaller --noconfirm --clean --onefile --windowed ^
   --icon assets\icon.ico ^
   --add-data "assets;assets" ^
   --collect-all customtkinter ^
+  --collect-data certifi ^
   main.py || goto :error
 
 echo.
 echo Listo: dist\MediaDownloaderPro.exe
-echo (config.json, history.json, logs y la carpeta bin se crean junto al .exe)
+echo (bin, logs, cache, config.json y history.json se crean en %%LOCALAPPDATA%%\MediaDownloaderPro)
 pause
 exit /b 0
 

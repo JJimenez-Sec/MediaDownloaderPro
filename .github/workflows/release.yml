@@ -23,7 +23,7 @@ jobs:
           python-version: "3.12"
       - run: pip install -r requirements.txt
       - run: python tools/make_icon.py
-      - run: pyinstaller --noconfirm --clean --onefile --windowed --name MediaDownloaderPro --icon assets/icon.ico --add-data "assets;assets" --collect-all customtkinter main.py
+      - run: pyinstaller --noconfirm --clean --onefile --windowed --name MediaDownloaderPro --icon assets/icon.ico --add-data "assets;assets" --collect-all customtkinter --collect-data certifi main.py
       - uses: actions/upload-artifact@v4
         with:
           name: windows-exe

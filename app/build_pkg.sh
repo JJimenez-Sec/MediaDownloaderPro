@@ -34,6 +34,7 @@ pyinstaller --noconfirm --clean --windowed --onedir \
   --target-architecture arm64 \
   --add-data "assets:assets" \
   --collect-all customtkinter \
+  --collect-data certifi \
   main.py
 # Firma ad-hoc (sin cuenta de desarrollador) para que arranque en Apple Silicon
 codesign --force --deep --sign - "dist/$APP_NAME.app"

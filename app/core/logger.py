@@ -4,7 +4,7 @@ from __future__ import annotations
 import logging
 from logging.handlers import RotatingFileHandler
 
-from .config import logs_dir
+from .paths import logs_dir
 
 _logger: logging.Logger | None = None
 

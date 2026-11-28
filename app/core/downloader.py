@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Optional
 from urllib.parse import urlparse
 
-from .dependencies import UA, env_with_bin, find_tool
+from .dependencies import UA, http_open, env_with_bin, find_tool
 
 ENGINE_YTDLP = "yt-dlp"
 ENGINE_SPOTDL = "spotdl"
@@ -55,7 +55,7 @@ def detect_engine(url: str) -> Optional[str]:
 
 def fetch_bytes(url: str, timeout: int = 10, limit: int = 3_000_000) -> bytes:
     req = urllib.request.Request(url, headers=UA)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with http_open(req, timeout) as resp:
         return resp.read(limit)
 
 
@@ -294,7 +294,7 @@ def build_ytdlp_cmd(r: DownloadRequest, exe: str, ffmpeg: Optional[str]) -> list
 
 def build_spotdl_cmd(r: DownloadRequest, exe: str, ffmpeg: Optional[str]) -> list[str]:
     fmt = r.audio_format.lower()
-    cmd = [exe, "download", r.url, "--output",
+    cmd = [exe, "download", r.url, "--simple-tui", "--output",
            os.path.join(r.out_dir, "{artists} - {title}.{output-ext}"), "--format", fmt]
     if fmt in ("mp3", "m4a", "opus"):
         cmd += ["--bitrate", {"max": "320k", "192": "192k", "128": "128k"}.get(r.audio_quality, "320k")]
@@ -306,9 +306,18 @@ def build_spotdl_cmd(r: DownloadRequest, exe: str, ffmpeg: Optional[str]) -> lis
 # -------------------------------------------------------------------- descarga
 ProgressFn = Callable[[Optional[float], str], None]   # porcentaje 0-100 o None (indeterminado), texto
 
-_PROG_RE = re.compile(r"\[PROG\]\s*([\d.]+)%\|([^|]*)\|(.*)")
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_PROG_RE = re.compile(r"\[PROG\]\s*([^|]*)\|([^|]*)\|(.*)")
+_DL_FALLBACK_RE = re.compile(
+    r"^\[download\]\s+~?\s*([\d.]+)%(?:\s+of\s+[^a-zA-Z]*\S+)?(?:\s+at\s+(\S+))?(?:\s+ETA\s+(\S+))?"
+)
 _ITEM_RE = re.compile(r"Downloading item (\d+) of (\d+)")
-_PCT_RE = re.compile(r"(\d{1,3})%")
+_POSTPROC_PREFIXES = (
+    "[Merger]", "[ExtractAudio]", "[VideoConvertor]", "[Metadata]",
+    "[EmbedThumbnail]", "[EmbedSubtitle]", "[Fixup", "[ModifyChapters]", "[MoveFiles]",
+)
+_SPOTDL_FOUND_RE = re.compile(r"Found\s+(\d+)\s+songs?", re.IGNORECASE)
+_SPOTDL_DONE_RE = re.compile(r"^(?:Downloaded|Skipping)\b", re.IGNORECASE)
 _FILE_RES = [
     re.compile(r"^\[download\] Destination: (.+)$"),
     re.compile(r'^\[Merger\] Merging formats into "(.+)"$'),
@@ -318,6 +327,83 @@ _FILE_RES = [
 ]
 _SKIP_EXT = (".vtt", ".srt", ".ass", ".jpg", ".jpeg", ".png", ".webp", ".part", ".json",
              ".ytdl", ".description")
+
+
+def strip_ansi(text: str) -> str:
+    return _ANSI_RE.sub("", text)
+
+
+def _clean_metric(val: str) -> str:
+    v = val.strip()
+    return "" if v.upper() in ("", "N/A", "NA", "UNKNOWN", "~", "NONE") else v
+
+
+def parse_ytdlp_progress(line: str, item_txt: str = "") -> Optional[tuple[Optional[float], str]]:
+    """Extrae (porcentaje 0..100 o None si indeterminado, texto) de una línea de yt-dlp."""
+    m = _PROG_RE.search(line)
+    if m:
+        pct_raw = m.group(1).strip().lstrip("~").rstrip("%").strip()
+        speed = _clean_metric(m.group(2))
+        eta = _clean_metric(m.group(3))
+        try:
+            pct: Optional[float] = max(0.0, min(100.0, float(pct_raw)))
+        except ValueError:
+            pct = None
+        if pct is None:
+            parts = [f"{item_txt}Descargando…"]
+            if speed:
+                parts.append(speed)
+            return None, "  ·  ".join(parts)
+        parts = [f"{item_txt}{pct:.1f}%"]
+        if speed:
+            parts.append(speed)
+        if eta:
+            parts.append(f"ETA {eta}")
+        return pct, "  ·  ".join(parts)
+
+    mf = _DL_FALLBACK_RE.match(line)
+    if mf:
+        pct = max(0.0, min(100.0, float(mf.group(1))))
+        speed = _clean_metric(mf.group(2) or "")
+        eta = _clean_metric(mf.group(3) or "")
+        parts = [f"{item_txt}{pct:.1f}%"]
+        if speed:
+            parts.append(speed)
+        if eta:
+            parts.append(f"ETA {eta}")
+        return pct, "  ·  ".join(parts)
+
+    if line.startswith(_POSTPROC_PREFIXES):
+        return None, f"{item_txt}Procesando audio/video con ffmpeg…"
+    return None
+
+
+def parse_spotdl_line(line: str, state: dict) -> Optional[tuple[Optional[float], str]]:
+    """Extrae progreso de spotdl sin confundir porcentajes en títulos de canciones."""
+    clean = strip_ansi(line).strip()
+    if not clean:
+        return None
+    mf = _SPOTDL_FOUND_RE.search(clean)
+    if mf:
+        total = int(mf.group(1))
+        state["total"] = total
+        if total > 1:
+            return 0.0, f"Encontradas {total} canciones…"
+        return None, "Buscando y descargando audio…"
+    if _SPOTDL_DONE_RE.match(clean):
+        state["done"] = state.get("done", 0) + 1
+        done = state["done"]
+        total = state.get("total", 0)
+        if total > 1:
+            pct = min(99.0, done / total * 100.0)
+            return pct, f"Descargadas {done}/{total} canciones ({pct:.0f}%)"
+        return None, "Finalizando descarga…"
+    low = clean.lower()
+    if "converting" in low or "ffmpeg" in low:
+        return None, "Procesando audio con ffmpeg…"
+    if "processing query" in low or "searching" in low:
+        return None, "Buscando coincidencia…"
+    return None
 
 
 def extract_filepath(line: str) -> Optional[str]:
@@ -380,24 +466,23 @@ class Downloader:
             raise DownloadError(f"No se pudo iniciar el proceso: {exc}") from exc
         with self._lock:
             self._proc = proc
+        on_progress(None, "Conectando…")
 
         tail: list[str] = []
         item_txt = ""
-        done_tracks = 0
+        spotdl_state: dict[str, int] = {"total": 0, "done": 0}
         filepath = ""
         assert proc.stdout is not None
         try:
             for raw in proc.stdout:
-                line = raw.rstrip()
+                line = strip_ansi(raw).rstrip()
                 if not line:
                     continue
-                if r.engine == ENGINE_YTDLP:
-                    m = _PROG_RE.search(line)
-                    if m:     # las líneas de progreso no se vuelcan a la consola
-                        pct = float(m.group(1))
-                        speed, eta = m.group(2).strip(), m.group(3).strip()
-                        on_progress(pct, f"{item_txt}{pct:.1f}%  ·  {speed}  ·  ETA {eta}")
-                        continue
+                if r.engine == ENGINE_YTDLP and "[PROG]" in line:
+                    parsed = parse_ytdlp_progress(line, item_txt)
+                    if parsed:
+                        on_progress(*parsed)
+                    continue
                 on_log(line)
                 tail.append(line)
                 tail = tail[-30:]
@@ -408,19 +493,14 @@ class Downloader:
                     mi = _ITEM_RE.search(line)
                     if mi:
                         item_txt = f"[{mi.group(1)}/{mi.group(2)}] "
-                    elif line.startswith(("[Merger]", "[ExtractAudio]", "[VideoConvertor]", "[Metadata]",
-                                          "[EmbedThumbnail]", "[EmbedSubtitle]", "[FixupM3u8]")):
-                        on_progress(None, f"{item_txt}Procesando con ffmpeg…")
-                else:
-                    if line.startswith("Downloaded"):
-                        done_tracks += 1
-                        on_progress(None, f"spotdl: {done_tracks} canción(es) descargada(s)")
                     else:
-                        mp = _PCT_RE.search(line)
-                        if mp:
-                            on_progress(float(mp.group(1)), f"{mp.group(1)}%")
-                        else:
-                            on_progress(None, "spotdl: procesando…")
+                        parsed = parse_ytdlp_progress(line, item_txt)
+                        if parsed:
+                            on_progress(*parsed)
+                else:
+                    parsed = parse_spotdl_line(line, spotdl_state)
+                    if parsed:
+                        on_progress(*parsed)
             code = proc.wait()
         finally:
             with self._lock:
@@ -432,7 +512,8 @@ class Downloader:
             raise DownloadCancelled()
         if code != 0:
             raise DownloadError(_classify_error("\n".join(tail)))
-        if r.engine == ENGINE_SPOTDL and done_tracks == 0 and any(
+        if r.engine == ENGINE_SPOTDL and spotdl_state["done"] == 0 and any(
                 "error" in t.lower() or "lookuperror" in t.lower() for t in tail):
             raise DownloadError(_classify_error("\n".join(tail)))
         return filepath
+

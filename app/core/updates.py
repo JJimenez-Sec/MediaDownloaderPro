@@ -8,14 +8,14 @@ import urllib.request
 from typing import Optional
 
 from .config import APP_VERSION, GITHUB_REPO
-from .dependencies import UA, env_with_bin, find_tool
+from .dependencies import UA, http_open, env_with_bin, find_tool
 
 CREATE_NO_WINDOW = 0x08000000
 
 
 def _get_json(url: str) -> dict:
     req = urllib.request.Request(url, headers=UA)
-    with urllib.request.urlopen(req, timeout=15) as resp:
+    with http_open(req, 15) as resp:
         return json.load(resp)
 
 
@@ -65,3 +65,4 @@ def app_update_available() -> Optional[tuple[str, str]]:
     except Exception:  # noqa: BLE001
         pass
     return None
+

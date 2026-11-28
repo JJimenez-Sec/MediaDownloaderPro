@@ -8,10 +8,15 @@ import webbrowser
 import customtkinter as ctk
 
 from core import updates
-from core.config import GITHUB_REPO, app_dir, bin_dir, logs_dir
+from core.config import GITHUB_REPO
 from core.downloader import BROWSERS
+from core.paths import app_dir, bin_dir, logs_dir
 from core.system import open_path
-from ui.theme import GREEN, GREY, RED
+from ui.theme import (
+    ACCENT, ACCENT_HOVER, BORDER, GREEN, MUTED, RED_SOFT,
+    SURFACE, SURFACE_HOVER, TEXT, ui_font,
+)
+from ui.widgets import Card
 
 
 class SettingsTab(ctk.CTkFrame):
@@ -19,56 +24,92 @@ class SettingsTab(ctk.CTkFrame):
         super().__init__(master, fg_color="transparent")
         self.app = app
         c = app.cfg
-        self.columnconfigure(1, weight=1)
+        self.columnconfigure(0, weight=1)
 
-        def row(r, label, widget_factory):
-            ctk.CTkLabel(self, text=label, anchor="w").grid(row=r, column=0, padx=12, pady=8, sticky="w")
+        # Tarjeta 1: Descargas
+        dl_card = Card(self)
+        dl_card.grid(row=0, column=0, pady=(0, 10), sticky="ew")
+        dl_card.columnconfigure(1, weight=1)
+        ctk.CTkLabel(dl_card, text="Preferencias de descarga", text_color=TEXT,
+                     font=ui_font(13, "bold")).grid(row=0, column=0, columnspan=2, padx=16, pady=(12, 4), sticky="w")
+
+        def row(parent, r, label, widget_factory):
+            ctk.CTkLabel(parent, text=label, anchor="w", text_color=MUTED, font=ui_font(12)
+                         ).grid(row=r, column=0, padx=(16, 12), pady=6, sticky="w")
             w = widget_factory()
-            w.grid(row=r, column=1, padx=12, pady=8, sticky="w")
+            w.grid(row=r, column=1, padx=(0, 16), pady=6, sticky="w")
             return w
 
-        self.cookies = row(0, "Cookies del navegador", lambda: ctk.CTkOptionMenu(
-            self, values=["Ninguno"] + BROWSERS[1:], width=160, command=self._changed))
+        self.cookies = row(dl_card, 1, "Cookies del navegador", lambda: ctk.CTkOptionMenu(
+            dl_card, values=["Ninguno"] + BROWSERS[1:], width=170, height=30, corner_radius=8,
+            fg_color=SURFACE, button_color=SURFACE, button_hover_color=SURFACE_HOVER,
+            text_color=TEXT, font=ui_font(12), command=self._changed))
         self.cookies.set(c.get("cookies_browser") or "Ninguno")
-        ctk.CTkLabel(self, text="Para contenido privado, con restricción de edad o inicios de sesión",
-                     text_color=GREY).grid(row=0, column=2, sticky="w")
 
         self.rate_var = tk.StringVar(value=c.get("rate_limit", ""))
-        row(1, "Límite de velocidad", lambda: ctk.CTkEntry(self, textvariable=self.rate_var, width=160,
-                                                          placeholder_text="ej. 500K, 2M"))
+        row(dl_card, 2, "Límite de velocidad", lambda: ctk.CTkEntry(
+            dl_card, textvariable=self.rate_var, width=170, height=32, corner_radius=8,
+            fg_color=SURFACE, border_color=BORDER, text_color=TEXT,
+            placeholder_text_color=MUTED, placeholder_text="ej. 500K, 2M", font=ui_font(12)))
+
         self.tpl_var = tk.StringVar(value=c.get("template", "%(title)s.%(ext)s"))
-        row(2, "Plantilla de nombre", lambda: ctk.CTkEntry(self, textvariable=self.tpl_var, width=320))
+        row(dl_card, 3, "Plantilla de nombre", lambda: ctk.CTkEntry(
+            dl_card, textvariable=self.tpl_var, width=330, height=32, corner_radius=8,
+            fg_color=SURFACE, border_color=BORDER, text_color=TEXT, font=ui_font(12)))
+
         self.langs_var = tk.StringVar(value=c.get("sub_langs", "es.*,en.*"))
-        row(3, "Idiomas de subtítulos", lambda: ctk.CTkEntry(self, textvariable=self.langs_var, width=160))
+        row(dl_card, 4, "Idiomas de subtítulos", lambda: ctk.CTkEntry(
+            dl_card, textvariable=self.langs_var, width=170, height=32, corner_radius=8,
+            fg_color=SURFACE, border_color=BORDER, text_color=TEXT, font=ui_font(12)))
         for v in (self.rate_var, self.tpl_var, self.langs_var):
             v.trace_add("write", lambda *_: self._changed())
 
+        # Tarjeta 2: Aplicación y mantenimiento
+        app_card = Card(self)
+        app_card.grid(row=1, column=0, sticky="ew")
+        app_card.columnconfigure(1, weight=1)
+        ctk.CTkLabel(app_card, text="Aplicación y mantenimiento", text_color=TEXT,
+                     font=ui_font(13, "bold")).grid(row=0, column=0, columnspan=2, padx=16, pady=(12, 4), sticky="w")
+
         self.notify_var = tk.BooleanVar(value=bool(c.get("notify", True)))
-        row(4, "Avisar al terminar", lambda: ctk.CTkSwitch(self, text="", variable=self.notify_var,
-                                                           command=self._changed))
+        row(app_card, 1, "Avisar al terminar", lambda: ctk.CTkSwitch(
+            app_card, text="", variable=self.notify_var, progress_color=ACCENT,
+            button_color=TEXT, fg_color=SURFACE, command=self._changed))
+
         self.upd_var = tk.BooleanVar(value=bool(c.get("check_updates", True)))
-        row(5, "Buscar actualizaciones al iniciar", lambda: ctk.CTkSwitch(self, text="", variable=self.upd_var,
-                                                                         command=self._changed))
+        row(app_card, 2, "Buscar actualizaciones al iniciar", lambda: ctk.CTkSwitch(
+            app_card, text="", variable=self.upd_var, progress_color=ACCENT,
+            button_color=TEXT, fg_color=SURFACE, command=self._changed))
 
-        sep = ctk.CTkFrame(self, height=2, fg_color="#333333")
-        sep.grid(row=6, column=0, columnspan=3, padx=12, pady=10, sticky="ew")
+        self.ver_lbl = ctk.CTkLabel(app_card, text="yt-dlp: comprobando…", anchor="w",
+                                    text_color=MUTED, font=ui_font(12))
+        self.ver_lbl.grid(row=3, column=0, columnspan=2, padx=16, pady=(6, 4), sticky="w")
 
-        self.ver_lbl = ctk.CTkLabel(self, text="yt-dlp: …", anchor="w", text_color=GREY)
-        self.ver_lbl.grid(row=7, column=0, columnspan=2, padx=12, sticky="w")
-        btns = ctk.CTkFrame(self, fg_color="transparent")
-        btns.grid(row=8, column=0, columnspan=3, padx=12, pady=8, sticky="w")
-        self.upd_btn = ctk.CTkButton(btns, text="⟳ Actualizar yt-dlp", command=self._update_ytdlp)
+        btns = ctk.CTkFrame(app_card, fg_color="transparent")
+        btns.grid(row=4, column=0, columnspan=2, padx=16, pady=(4, 8), sticky="w")
+        self.upd_btn = ctk.CTkButton(
+            btns, text="Actualizar yt-dlp", height=32, corner_radius=8,
+            fg_color=ACCENT, hover_color=ACCENT_HOVER, text_color=TEXT, font=ui_font(12, "bold"),
+            command=self._update_ytdlp)
         self.upd_btn.pack(side="left")
-        ctk.CTkButton(btns, text="Buscar actualización de la app", fg_color="#2b2b2b",
-                      command=self._check_app).pack(side="left", padx=8)
-        ctk.CTkButton(btns, text="📄 Carpeta de logs", fg_color="#2b2b2b",
-                      command=lambda: self._open(logs_dir())).pack(side="left")
-        ctk.CTkButton(btns, text="🗂 Carpeta de datos", fg_color="#2b2b2b",
-                      command=lambda: self._open(app_dir())).pack(side="left", padx=8)
-        self.msg = ctk.CTkLabel(self, text="", anchor="w", text_color=GREY)
-        self.msg.grid(row=9, column=0, columnspan=3, padx=12, sticky="w")
-        link = ctk.CTkLabel(self, text=f"github.com/{GITHUB_REPO}", text_color="#5dade2", cursor="hand2")
-        link.grid(row=10, column=0, columnspan=3, padx=12, pady=16, sticky="w")
+
+        for label, cb in (
+            ("Buscar actualización", self._check_app),
+            ("Carpeta de logs", lambda: self._open(logs_dir())),
+            ("Carpeta de datos", lambda: self._open(app_dir())),
+        ):
+            ctk.CTkButton(
+                btns, text=label, height=32, corner_radius=8,
+                fg_color=SURFACE, hover_color=SURFACE_HOVER, text_color=TEXT,
+                border_width=1, border_color=BORDER, font=ui_font(12),
+                command=cb).pack(side="left", padx=(8, 0))
+
+        self.msg = ctk.CTkLabel(app_card, text="", anchor="w", text_color=MUTED, font=ui_font(12))
+        self.msg.grid(row=5, column=0, columnspan=2, padx=16, pady=(2, 6), sticky="w")
+
+        link = ctk.CTkLabel(app_card, text=f"github.com/{GITHUB_REPO}", text_color=ACCENT,
+                            font=ui_font(12), cursor="hand2")
+        link.grid(row=6, column=0, columnspan=2, padx=16, pady=(0, 14), sticky="w")
         link.bind("<Button-1>", lambda _e: webbrowser.open(f"https://github.com/{GITHUB_REPO}"))
 
     def _changed(self, *_a) -> None:
@@ -85,7 +126,7 @@ class SettingsTab(ctk.CTkFrame):
             path.mkdir(parents=True, exist_ok=True)
             open_path(str(path))
         except OSError as exc:
-            self.msg.configure(text=f"No se pudo abrir: {exc}", text_color=RED)
+            self.msg.configure(text=f"No se pudo abrir: {exc}", text_color=RED_SOFT)
 
     def refresh_versions(self) -> None:
         def work():
@@ -95,19 +136,19 @@ class SettingsTab(ctk.CTkFrame):
         threading.Thread(target=work, daemon=True).start()
 
     def _update_ytdlp(self) -> None:
-        """Reinstala la última versión de yt-dlp en ./bin (tiene prioridad sobre el PATH)."""
-        self.msg.configure(text=f"Actualizando yt-dlp en {bin_dir()}…", text_color=GREY)
+        """Reinstala la última versión de yt-dlp en bin_dir() (tiene prioridad sobre el PATH)."""
+        self.msg.configure(text=f"Actualizando yt-dlp en {bin_dir()}…", text_color=MUTED)
         self.app.install_requirements(only=["yt-dlp"])
 
     def _check_app(self) -> None:
-        self.msg.configure(text="Buscando…", text_color=GREY)
+        self.msg.configure(text="Buscando…", text_color=MUTED)
 
         def work():
             res = updates.app_update_available()
             if res:
                 self.app.ui(lambda: self.msg.configure(
-                    text=f"🆕 Versión {res[0]} disponible: {res[1]}", text_color=GREEN))
+                    text=f"Versión {res[0]} disponible: {res[1]}", text_color=GREEN))
             else:
                 self.app.ui(lambda: self.msg.configure(text="Tienes la última versión (o no hay conexión).",
-                                                       text_color=GREY))
+                                                       text_color=MUTED))
         threading.Thread(target=work, daemon=True).start()

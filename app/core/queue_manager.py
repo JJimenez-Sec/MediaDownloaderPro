@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, replace
 from typing import Callable, Optional
 
 from .downloader import (DownloadCancelled, DownloadError, DownloadRequest, Downloader)
@@ -51,7 +51,7 @@ class QueueManager:
                 self.batch_done = 0
                 self._worker = threading.Thread(target=self._loop, daemon=True)
                 self._worker.start()
-        self._on_update(item)
+        self._on_update(replace(item))
         return item
 
     def pending_count(self) -> int:
@@ -83,7 +83,7 @@ class QueueManager:
                 if i.status == PENDING:
                     i.status, i.text = CANCELLED, "Cancelado"
         for i in list(self.items):
-            self._on_update(i)
+            self._on_update(replace(i))
         self.cancel_current()
 
     def clear_finished(self) -> None:
@@ -100,18 +100,19 @@ class QueueManager:
                 self.batch_done = 0
                 self._worker = threading.Thread(target=self._loop, daemon=True)
                 self._worker.start()
-        self._on_update(item)
+        self._on_update(replace(item))
 
     # ---- hilo de trabajo
     def _next_pending(self) -> Optional[QueueItem]:
         with self._lock:
             item = next((i for i in self.items if i.status == PENDING), None)
             if item:
-                item.status, item.text = RUNNING, "Iniciando…"
+                item.status, item.pct, item.text = RUNNING, None, "Iniciando…"
                 self.current = item
             else:
                 self.current = None
-                self._worker = None     # evita la carrera con add(): el siguiente add crea otro hilo
+                if self._worker is threading.current_thread():
+                    self._worker = None     # evita la carrera con add(): el siguiente add crea otro hilo
             return item
 
     def _loop(self) -> None:
@@ -120,15 +121,20 @@ class QueueManager:
             item = self._next_pending()
             if item is None:
                 break
-            self._on_update(item)
-            last = [0.0]
+            self._on_update(replace(item))
+            last_t = [0.0]
+            last_indet = [True]
 
-            def progress(pct, text, item=item, last=last):
+            def progress(pct, text, item=item, last_t=last_t, last_indet=last_indet):
                 now = time.monotonic()
                 item.pct, item.text = pct, text
-                if now - last[0] >= 0.15:
-                    last[0] = now
-                    self._on_update(item)
+                indet = pct is None
+                # Emitir inmediatamente al cambiar de modo o al completar, sin perder transiciones a ffmpeg
+                force = (indet != last_indet[0]) or (pct is not None and pct >= 100.0)
+                if force or (now - last_t[0]) >= 0.10:
+                    last_t[0] = now
+                    last_indet[0] = indet
+                    self._on_update(replace(item))
 
             def logline(m, item=item):
                 log.info("[%s] %s", item.id, m)
@@ -136,16 +142,21 @@ class QueueManager:
 
             try:
                 item.filepath = self._dl.run(item.request, progress, logline)
-                item.status, item.pct, item.text = DONE, 100.0, "✔ Completado"
+                item.status, item.pct, item.text = DONE, 100.0, "Completado"
                 self.batch_done += 1
             except DownloadCancelled:
-                item.status, item.text = CANCELLED, "Cancelado"
+                item.status, item.pct, item.text = CANCELLED, 0.0, "Cancelado"
             except DownloadError as exc:
-                item.status, item.error, item.text = ERROR, str(exc), f"✖ {exc}"
+                item.status, item.pct, item.error, item.text = ERROR, 0.0, str(exc), str(exc)
                 log.error("Error en %s: %s", item.request.url, exc)
             except Exception as exc:  # noqa: BLE001
-                item.status, item.error, item.text = ERROR, str(exc), f"✖ Error inesperado: {exc}"
+                item.status, item.pct, item.error, item.text = ERROR, 0.0, str(exc), f"Error inesperado: {exc}"
                 log.exception("Error inesperado")
-            self._on_update(item)
-            self._on_item_done(item)
-        self._on_idle()
+            snap = replace(item)
+            self._on_update(snap)
+            self._on_item_done(snap)
+        with self._lock:
+            idle = (self._worker is None and self.current is None
+                    and not any(i.status == PENDING for i in self.items))
+        if idle:
+            self._on_idle()

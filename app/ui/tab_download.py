@@ -1,4 +1,4 @@
-"""Pestaña "Descargar": URL, detección de motor, calidad y opciones extra."""
+"""Pestaña "Descargar": URL, detección de motor, calidad y opciones avanzadas."""
 from __future__ import annotations
 
 import io
@@ -11,7 +11,11 @@ import customtkinter as ctk
 
 from core import downloader as dl
 from core.downloader import DownloadRequest
-from ui.theme import ACCENT, AMBER, GREY, RED, SPOTIFY
+from ui.theme import (
+    ACCENT, ACCENT_HOVER, AMBER, BORDER, CARD, MUTED,
+    RED_BG, RED_SOFT, SPOTIFY, SURFACE, SURFACE_HOVER, TEXT, ui_font,
+)
+from ui.widgets import Card
 
 SUBS_LABELS = {"Sin subtítulos": "none", "Incrustar en el MP4": "embed", "Archivo .srt": "srt"}
 PLAYLIST_LABELS = {"Solo este vídeo": "single", "Lista completa": "all"}
@@ -27,6 +31,8 @@ class DownloadTab(ctk.CTkFrame):
         self.token = 0
         self.debounce_id = None
         self.offered_clip = ""
+        self.analyzing = False
+        self.advanced_visible = False
         self._thumb_img = None
         self._build()
 
@@ -35,107 +41,183 @@ class DownloadTab(ctk.CTkFrame):
         cfg = self.app.cfg
         self.columnconfigure(0, weight=1)
 
-        self.clip_frame = ctk.CTkFrame(self, fg_color="#2a3b4d")
-        self.clip_lbl = ctk.CTkLabel(self.clip_frame, text="", anchor="w")
-        self.clip_lbl.pack(side="left", padx=10, pady=4)
-        ctk.CTkButton(self.clip_frame, text="Usar", width=60, height=24, command=self._use_clip
-                      ).pack(side="right", padx=8)
+        # Aviso discreto de portapapeles
+        self.clip_frame = ctk.CTkFrame(self, fg_color=CARD, border_width=1, border_color=ACCENT,
+                                       corner_radius=10)
+        self.clip_lbl = ctk.CTkLabel(self.clip_frame, text="", anchor="w", text_color=TEXT, font=ui_font(12))
+        self.clip_lbl.pack(side="left", padx=12, pady=6)
+        ctk.CTkButton(
+            self.clip_frame, text="Usar URL", width=78, height=26, corner_radius=6,
+            fg_color=ACCENT, hover_color=ACCENT_HOVER, text_color=TEXT, font=ui_font(11, "bold"),
+            command=self._use_clip).pack(side="right", padx=10, pady=6)
 
-        urlf = ctk.CTkFrame(self)
-        urlf.grid(row=1, column=0, pady=4, sticky="ew")
-        urlf.columnconfigure(0, weight=1)
+        # Tarjeta 1: URL + detección + vista previa
+        url_card = Card(self)
+        url_card.grid(row=1, column=0, pady=(0, 10), sticky="ew")
+        url_card.columnconfigure(0, weight=1)
+
         self.url_var = tk.StringVar()
         self.url_var.trace_add("write", lambda *_: self._url_changed())
-        self.url_entry = ctk.CTkEntry(urlf, textvariable=self.url_var, height=38,
-                                      placeholder_text="Pega aquí la URL (YouTube, SoundCloud, TikTok, Spotify…)")
-        self.url_entry.grid(row=0, column=0, padx=(12, 6), pady=10, sticky="ew")
-        ctk.CTkButton(urlf, text="📋 Pegar", width=90, height=38, command=self.paste
-                      ).grid(row=0, column=1, padx=(0, 6))
-        self.badge = ctk.CTkLabel(urlf, text="Motor: —", width=130, corner_radius=12,
-                                  fg_color="#2b2b2b", text_color=GREY)
-        self.badge.grid(row=0, column=2, padx=(0, 12))
-        infof = ctk.CTkFrame(urlf, fg_color="transparent")
-        infof.grid(row=1, column=0, columnspan=3, padx=12, pady=(0, 8), sticky="ew")
-        self.thumb_lbl = ctk.CTkLabel(infof, text="")
-        self.info_lbl = ctk.CTkLabel(infof, text="", anchor="w", text_color=GREY, wraplength=680, justify="left")
-        self.info_lbl.pack(side="left", padx=(0, 0), fill="x", expand=True)
+        self.url_entry = ctk.CTkEntry(
+            url_card, textvariable=self.url_var, height=42, corner_radius=8,
+            fg_color=SURFACE, border_width=1, border_color=BORDER, text_color=TEXT,
+            placeholder_text_color=MUTED, font=ui_font(13),
+            placeholder_text="Pega una URL de YouTube, Spotify, SoundCloud, TikTok…")
+        self.url_entry.grid(row=0, column=0, padx=(14, 8), pady=12, sticky="ew")
 
-        opt = ctk.CTkFrame(self)
-        opt.grid(row=2, column=0, pady=4, sticky="ew")
+        ctk.CTkButton(
+            url_card, text="Pegar", width=80, height=42, corner_radius=8,
+            fg_color=SURFACE, hover_color=SURFACE_HOVER, text_color=TEXT,
+            border_width=1, border_color=BORDER, font=ui_font(12, "bold"),
+            command=self.paste).grid(row=0, column=1, padx=(0, 8), pady=12)
+
+        self.badge = ctk.CTkLabel(
+            url_card, text="Motor: —", width=116, height=30, corner_radius=15,
+            fg_color=SURFACE, text_color=MUTED, font=ui_font(11, "bold"))
+        self.badge.grid(row=0, column=2, padx=(0, 14), pady=12)
+
+        self.preview_frame = ctk.CTkFrame(url_card, fg_color="transparent")
+        self.thumb_lbl = ctk.CTkLabel(self.preview_frame, text="")
+        self.info_lbl = ctk.CTkLabel(
+            self.preview_frame, text="", anchor="w", text_color=MUTED,
+            font=ui_font(12), wraplength=660, justify="left")
+        self.info_lbl.pack(side="left", fill="x", expand=True)
+
+        # Tarjeta 2: Modo, calidad y opciones avanzadas colapsables
+        opt = Card(self)
+        opt.grid(row=2, column=0, pady=(0, 10), sticky="ew")
         opt.columnconfigure(1, weight=1)
-        r = 0
-        ctk.CTkLabel(opt, text="Modo").grid(row=r, column=0, padx=12, pady=(10, 4), sticky="w")
-        self.mode_btn = ctk.CTkSegmentedButton(opt, values=["Video", "Audio"], command=self._mode_changed)
+
+        ctk.CTkLabel(opt, text="Modo", text_color=MUTED, font=ui_font(12)
+                     ).grid(row=0, column=0, padx=(16, 12), pady=(14, 6), sticky="w")
+        mode_row = ctk.CTkFrame(opt, fg_color="transparent")
+        mode_row.grid(row=0, column=1, padx=(0, 16), pady=(14, 6), sticky="ew")
+
+        self.mode_btn = ctk.CTkSegmentedButton(
+            mode_row, values=["Video", "Audio"], command=self._mode_changed,
+            fg_color=SURFACE, selected_color=ACCENT, selected_hover_color=ACCENT_HOVER,
+            unselected_color=SURFACE, unselected_hover_color=SURFACE_HOVER,
+            text_color=TEXT, font=ui_font(12, "bold"))
         self.mode_btn.set(cfg.get("mode", "Video"))
-        self.mode_btn.grid(row=r, column=1, padx=12, pady=(10, 4), sticky="w")
+        self.mode_btn.pack(side="left")
 
-        r += 1
-        ctk.CTkLabel(opt, text="Calidad").grid(row=r, column=0, padx=12, pady=4, sticky="w")
-        self.quality_menu = ctk.CTkOptionMenu(opt, values=["—"], width=380, dynamic_resizing=False)
-        self.quality_menu.grid(row=r, column=1, padx=12, pady=4, sticky="w")
-
-        r += 1
-        self.fmt_lbl = ctk.CTkLabel(opt, text="Formato")
-        self.fmt_lbl.grid(row=r, column=0, padx=12, pady=4, sticky="w")
-        fr = ctk.CTkFrame(opt, fg_color="transparent")
-        fr.grid(row=r, column=1, padx=12, pady=4, sticky="w")
-        self.fmt_menu = ctk.CTkOptionMenu(fr, values=dl.AUDIO_FORMATS, width=110, command=lambda _v: self._save())
+        self.fmt_menu = ctk.CTkOptionMenu(
+            mode_row, values=dl.AUDIO_FORMATS, width=96, height=30, corner_radius=8,
+            fg_color=SURFACE, button_color=SURFACE, button_hover_color=SURFACE_HOVER,
+            text_color=TEXT, font=ui_font(12), command=lambda _v: self._save())
         self.fmt_menu.set(cfg.get("audio_format", "MP3"))
-        self.aq_menu = ctk.CTkOptionMenu(fr, values=["Máxima (320k / VBR 0)", "192 kbps", "128 kbps"], width=190)
-        self.mp4_lbl = ctk.CTkLabel(fr, text="Contenedor: MP4 (ffmpeg)", text_color=GREY)
+        self.aq_menu = ctk.CTkOptionMenu(
+            mode_row, values=["Máxima (320k / VBR 0)", "192 kbps", "128 kbps"],
+            width=185, height=30, corner_radius=8, fg_color=SURFACE,
+            button_color=SURFACE, button_hover_color=SURFACE_HOVER,
+            text_color=TEXT, font=ui_font(12))
+        self.mp4_lbl = ctk.CTkLabel(mode_row, text="MP4 · códec original + ffmpeg",
+                                    text_color=MUTED, font=ui_font(12))
 
-        r += 1
-        self.extra_lbl = ctk.CTkLabel(opt, text="Extras")
-        self.extra_lbl.grid(row=r, column=0, padx=12, pady=4, sticky="w")
-        ex = ctk.CTkFrame(opt, fg_color="transparent")
-        ex.grid(row=r, column=1, padx=12, pady=4, sticky="w")
-        self.subs_menu = ctk.CTkOptionMenu(ex, values=list(SUBS_LABELS), width=170, command=lambda _v: self._save())
+        ctk.CTkLabel(opt, text="Calidad", text_color=MUTED, font=ui_font(12)
+                     ).grid(row=1, column=0, padx=(16, 12), pady=6, sticky="w")
+        self.quality_menu = ctk.CTkOptionMenu(
+            opt, values=["★ Máxima disponible"], width=380, height=32, corner_radius=8,
+            fg_color=SURFACE, button_color=SURFACE, button_hover_color=SURFACE_HOVER,
+            text_color=TEXT, font=ui_font(12), dynamic_resizing=False)
+        self.quality_menu.grid(row=1, column=1, padx=(0, 16), pady=6, sticky="w")
+
+        self.adv_toggle = ctk.CTkButton(
+            opt, text="▸ Opciones avanzadas", width=160, height=26, anchor="w",
+            fg_color="transparent", hover_color=SURFACE, text_color=MUTED, font=ui_font(12),
+            command=self._toggle_advanced)
+        self.adv_toggle.grid(row=2, column=0, columnspan=2, padx=12, pady=(4, 12), sticky="w")
+
+        # Contenedor colapsable para subtítulos, miniatura, playlist y recorte
+        self.adv_frame = ctk.CTkFrame(opt, fg_color="transparent")
+        self.adv_frame.columnconfigure(1, weight=1)
+
+        self.extra_lbl = ctk.CTkLabel(self.adv_frame, text="Extras", text_color=MUTED, font=ui_font(12))
+        self.extra_lbl.grid(row=0, column=0, padx=(4, 12), pady=5, sticky="w")
+        ex = ctk.CTkFrame(self.adv_frame, fg_color="transparent")
+        ex.grid(row=0, column=1, pady=5, sticky="w")
+        self.subs_menu = ctk.CTkOptionMenu(
+            ex, values=list(SUBS_LABELS), width=170, height=30, corner_radius=8,
+            fg_color=SURFACE, button_color=SURFACE, button_hover_color=SURFACE_HOVER,
+            text_color=TEXT, font=ui_font(12), command=lambda _v: self._save())
         inv = {v: k for k, v in SUBS_LABELS.items()}
         self.subs_menu.set(inv.get(cfg.get("subs_mode", "none"), "Sin subtítulos"))
         self.thumb_var = tk.BooleanVar(value=bool(cfg.get("embed_thumbnail", True)))
-        self.thumb_chk = ctk.CTkCheckBox(ex, text="Incrustar miniatura / carátula", variable=self.thumb_var,
-                                         command=self._save)
-        self.subs_menu.pack(side="left")
-        self.thumb_chk.pack(side="left", padx=12)
+        self.thumb_chk = ctk.CTkCheckBox(
+            ex, text="Incrustar miniatura / carátula", variable=self.thumb_var,
+            fg_color=ACCENT, hover_color=ACCENT_HOVER, border_color=BORDER,
+            text_color=TEXT, font=ui_font(12), command=self._save)
+        self.subs_menu.pack(side="left", padx=(0, 12))
+        self.thumb_chk.pack(side="left")
 
-        r += 1
-        self.pl_lbl = ctk.CTkLabel(opt, text="Playlist")
-        self.pl_lbl.grid(row=r, column=0, padx=12, pady=4, sticky="w")
-        pf = ctk.CTkFrame(opt, fg_color="transparent")
-        pf.grid(row=r, column=1, padx=12, pady=4, sticky="w")
-        self.pl_menu = ctk.CTkOptionMenu(pf, values=list(PLAYLIST_LABELS), width=170, command=self._pl_changed)
+        self.pl_lbl = ctk.CTkLabel(self.adv_frame, text="Playlist", text_color=MUTED, font=ui_font(12))
+        self.pl_lbl.grid(row=1, column=0, padx=(4, 12), pady=5, sticky="w")
+        pf = ctk.CTkFrame(self.adv_frame, fg_color="transparent")
+        pf.grid(row=1, column=1, pady=5, sticky="w")
+        self.pl_menu = ctk.CTkOptionMenu(
+            pf, values=list(PLAYLIST_LABELS), width=170, height=30, corner_radius=8,
+            fg_color=SURFACE, button_color=SURFACE, button_hover_color=SURFACE_HOVER,
+            text_color=TEXT, font=ui_font(12), command=self._pl_changed)
         self.pl_menu.pack(side="left")
-        self.items_entry = ctk.CTkEntry(pf, width=230, placeholder_text="Elementos: 1-5,8 (opcional)",
-                                        state="disabled")
+        self.items_entry = ctk.CTkEntry(
+            pf, width=220, height=30, corner_radius=8, fg_color=SURFACE,
+            border_color=BORDER, text_color=TEXT, placeholder_text_color=MUTED,
+            placeholder_text="Elementos: 1-5,8 (opcional)", state="disabled", font=ui_font(12))
         self.items_entry.pack(side="left", padx=8)
 
-        r += 1
-        self.trim_lbl = ctk.CTkLabel(opt, text="Recorte")
-        self.trim_lbl.grid(row=r, column=0, padx=12, pady=(4, 10), sticky="w")
-        tf = ctk.CTkFrame(opt, fg_color="transparent")
-        tf.grid(row=r, column=1, padx=12, pady=(4, 10), sticky="w")
-        self.trim_start = ctk.CTkEntry(tf, width=110, placeholder_text="Inicio 0:30")
-        self.trim_end = ctk.CTkEntry(tf, width=110, placeholder_text="Fin 1:45")
+        self.trim_lbl = ctk.CTkLabel(self.adv_frame, text="Recorte", text_color=MUTED, font=ui_font(12))
+        self.trim_lbl.grid(row=2, column=0, padx=(4, 12), pady=(5, 4), sticky="w")
+        tf = ctk.CTkFrame(self.adv_frame, fg_color="transparent")
+        tf.grid(row=2, column=1, pady=(5, 4), sticky="w")
+        self.trim_start = ctk.CTkEntry(
+            tf, width=105, height=30, corner_radius=8, fg_color=SURFACE,
+            border_color=BORDER, text_color=TEXT, placeholder_text_color=MUTED,
+            placeholder_text="Inicio 0:30", font=ui_font(12))
+        self.trim_end = ctk.CTkEntry(
+            tf, width=105, height=30, corner_radius=8, fg_color=SURFACE,
+            border_color=BORDER, text_color=TEXT, placeholder_text_color=MUTED,
+            placeholder_text="Fin 1:45", font=ui_font(12))
         self.trim_start.pack(side="left")
-        ctk.CTkLabel(tf, text="→").pack(side="left", padx=6)
+        ctk.CTkLabel(tf, text="→", text_color=MUTED).pack(side="left", padx=8)
         self.trim_end.pack(side="left")
-        ctk.CTkLabel(tf, text="(opcional)", text_color=GREY).pack(side="left", padx=8)
+        ctk.CTkLabel(tf, text="(opcional)", text_color=MUTED, font=ui_font(11)
+                     ).pack(side="left", padx=8)
         self._rows = {"extra": (self.extra_lbl, ex), "pl": (self.pl_lbl, pf), "trim": (self.trim_lbl, tf)}
 
-        dest = ctk.CTkFrame(self)
-        dest.grid(row=3, column=0, pady=4, sticky="ew")
-        dest.columnconfigure(0, weight=1)
+        # Tarjeta 3: Carpeta de destino
+        dest = Card(self)
+        dest.grid(row=3, column=0, pady=(0, 12), sticky="ew")
+        dest.columnconfigure(1, weight=1)
+        ctk.CTkLabel(dest, text="Guardar en", text_color=MUTED, font=ui_font(12)
+                     ).grid(row=0, column=0, padx=(14, 10), pady=10, sticky="w")
         self.dir_var = tk.StringVar(value=cfg["output_dir"])
-        ctk.CTkEntry(dest, textvariable=self.dir_var, state="readonly", height=34
-                     ).grid(row=0, column=0, padx=(12, 6), pady=10, sticky="ew")
-        ctk.CTkButton(dest, text="📁 Cambiar…", width=110, command=self.choose_dir
-                      ).grid(row=0, column=1, padx=(0, 12))
+        ctk.CTkEntry(
+            dest, textvariable=self.dir_var, state="readonly", height=34, corner_radius=8,
+            fg_color=SURFACE, border_color=BORDER, text_color=TEXT, font=ui_font(12)
+        ).grid(row=0, column=1, padx=(0, 8), pady=10, sticky="ew")
+        ctk.CTkButton(
+            dest, text="Cambiar", width=96, height=34, corner_radius=8,
+            fg_color=SURFACE, hover_color=SURFACE_HOVER, text_color=TEXT,
+            border_width=1, border_color=BORDER, font=ui_font(12),
+            command=self.choose_dir).grid(row=0, column=2, padx=(0, 14), pady=10)
 
-        self.dl_btn = ctk.CTkButton(self, text="⬇  Añadir a la cola y descargar", height=42,
-                                    font=ctk.CTkFont(size=15, weight="bold"), command=self.add_to_queue,
-                                    state="disabled")
-        self.dl_btn.grid(row=4, column=0, pady=8, sticky="ew")
+        # Botón principal de descarga
+        self.dl_btn = ctk.CTkButton(
+            self, text="Descargar", height=44, corner_radius=10,
+            fg_color=ACCENT, hover_color=ACCENT_HOVER, text_color=TEXT,
+            font=ui_font(14, "bold"), command=self.add_to_queue, state="disabled")
+        self.dl_btn.grid(row=4, column=0, sticky="ew")
+
         self._mode_changed(self.mode_btn.get())
+
+    def _toggle_advanced(self, show: bool | None = None) -> None:
+        self.advanced_visible = (not self.advanced_visible) if show is None else show
+        if self.advanced_visible and self.engine != dl.ENGINE_SPOTDL:
+            self.adv_frame.grid(row=3, column=0, columnspan=2, padx=12, pady=(0, 12), sticky="ew")
+            self.adv_toggle.configure(text="▾ Opciones avanzadas")
+        else:
+            self.adv_frame.grid_remove()
+            self.adv_toggle.configure(text="▸ Opciones avanzadas")
 
     # ------------------------------------------------------------- portapapeles
     def check_clipboard(self) -> None:
@@ -147,8 +229,9 @@ class DownloadTab(ctk.CTkFrame):
             return
         if text and text != self.offered_clip and dl.is_valid_url(text):
             self.offered_clip = text
-            self.clip_lbl.configure(text=f"📋 URL en el portapapeles: {text[:60]}{'…' if len(text) > 60 else ''}")
-            self.clip_frame.grid(row=0, column=0, pady=(0, 4), sticky="ew")
+            self.clip_lbl.configure(
+                text=f"URL en el portapapeles: {text[:64]}{'…' if len(text) > 64 else ''}")
+            self.clip_frame.grid(row=0, column=0, pady=(0, 10), sticky="ew")
 
     def _use_clip(self) -> None:
         self.url_var.set(self.offered_clip)
@@ -164,6 +247,7 @@ class DownloadTab(ctk.CTkFrame):
     def _url_changed(self) -> None:
         url = self.url_var.get().strip()
         self.info = None
+        self.analyzing = False
         self.token += 1
         self.clip_frame.grid_remove()
         self._set_thumb(None)
@@ -173,41 +257,47 @@ class DownloadTab(ctk.CTkFrame):
         self.engine = dl.detect_engine(url) if url else None
 
         if not url:
-            self._badge("Motor: —", GREY, "#2b2b2b")
-            self.info_lbl.configure(text="", text_color=GREY)
+            self._badge("Motor: —", MUTED, SURFACE)
+            self._set_preview("")
         elif not self.engine:
-            self._badge("URL no válida", "white", "#a93226")
-            self.info_lbl.configure(text="Introduce una URL completa que empiece por http:// o https://",
-                                    text_color=RED)
+            self._badge("URL inválida", RED_SOFT, RED_BG)
+            self._set_preview("Introduce una URL completa que empiece por http:// o https://", RED_SOFT)
         elif self.engine == dl.ENGINE_SPOTDL:
-            self._badge("Motor: spotdl 🎵", "white", SPOTIFY)
-            self.info_lbl.configure(text="Spotify detectado: modo Audio (spotdl busca la mejor coincidencia).",
-                                    text_color=GREY)
+            self._badge("spotdl · Audio", "white", SPOTIFY)
+            self._set_preview("Spotify detectado: modo bloqueado a Audio (spotdl).", MUTED)
         else:
-            self._badge("Motor: yt-dlp", "white", ACCENT)
-            self.info_lbl.configure(text="", text_color=GREY)
+            self._badge("yt-dlp", "white", ACCENT)
+            self._set_preview("")
             self._schedule_analysis()
+
         if self.engine == dl.ENGINE_SPOTDL:
             self.mode_btn.set("Audio")
-            self.mode_btn.configure(state="disabled")
-        else:
-            self.mode_btn.configure(state="normal")
+            self._toggle_advanced(False)
         self._mode_changed(self.mode_btn.get())
 
-    def _badge(self, text, fg, bg) -> None:
+    def _badge(self, text: str, fg: str, bg: str) -> None:
         self.badge.configure(text=text, text_color=fg, fg_color=bg)
+
+    def _set_preview(self, text: str, color: str = MUTED) -> None:
+        self.info_lbl.configure(text=text, text_color=color)
+        if text or self._thumb_img is not None:
+            self.preview_frame.grid(row=1, column=0, columnspan=3, padx=14, pady=(0, 12), sticky="ew")
+        else:
+            self.preview_frame.grid_remove()
 
     def _schedule_analysis(self) -> None:
         if not self.app.tools.get("yt-dlp"):
-            self.info_lbl.configure(text="Instala yt-dlp para analizar la URL.", text_color=AMBER)
+            self._set_preview("Instala yt-dlp arriba para analizar la URL.", AMBER)
             return
-        self.debounce_id = self.after(500, self._start_analysis)
+        self.debounce_id = self.after(450, self._start_analysis)
 
     def _start_analysis(self) -> None:
         self.debounce_id = None
         url, token = self.url_var.get().strip(), self.token
         cookies = self.app.cfg.get("cookies_browser", "")
-        self.info_lbl.configure(text="⏳ Analizando formatos disponibles…", text_color=GREY)
+        self.analyzing = True
+        self._set_preview("Analizando formatos disponibles…", MUTED)
+        self.on_state_changed()
 
         def work():
             try:
@@ -229,30 +319,33 @@ class DownloadTab(ctk.CTkFrame):
 
     def _analysis_done(self, token: int, info, error, thumb_bytes) -> None:
         if token != self.token:
-            return  # resultado obsoleto
+            return
+        self.analyzing = False
         if error:
             self.info = None
-            self.info_lbl.configure(text=f"⚠ {error}", text_color=RED)
+            self._set_preview(error, RED_SOFT)
         else:
             self.info = info
-            self.info_lbl.configure(text=info.summary(), text_color="#d0d0d0")
+            self._set_thumb(thumb_bytes)
+            self._set_preview(info.summary(), TEXT)
             if info.is_playlist and "v=" not in self.url_var.get():
                 self.pl_menu.set("Lista completa")
                 self._pl_changed("Lista completa")
-            self._set_thumb(thumb_bytes)
+                self._toggle_advanced(True)
         self._mode_changed(self.mode_btn.get())
 
     def _set_thumb(self, data: bytes | None) -> None:
-        self.thumb_lbl.pack_forget()     # evita image=None, que falla en algunas versiones de CTk
+        self.thumb_lbl.pack_forget()
+        self._thumb_img = None
         if not data:
             return
         try:
             from PIL import Image
             img = Image.open(io.BytesIO(data)).convert("RGB")
-            img.thumbnail((128, 72))
+            img.thumbnail((112, 63))
             self._thumb_img = ctk.CTkImage(light_image=img, dark_image=img, size=img.size)
             self.thumb_lbl.configure(image=self._thumb_img, text="")
-            self.thumb_lbl.pack(side="left", padx=(0, 10), before=self.info_lbl)
+            self.thumb_lbl.pack(side="left", padx=(0, 12), before=self.info_lbl)
         except Exception:  # noqa: BLE001
             self._thumb_img = None
 
@@ -266,8 +359,8 @@ class DownloadTab(ctk.CTkFrame):
         for w in (self.fmt_menu, self.aq_menu, self.mp4_lbl):
             w.pack_forget()
         if audio:
-            self.fmt_menu.pack(side="left")
-            self.aq_menu.pack(side="left", padx=8)
+            self.fmt_menu.pack(side="left", padx=(12, 6))
+            self.aq_menu.pack(side="left")
             if spotify:
                 labels = ["★ Máxima: mejor coincidencia (hasta 320 kbps)"]
             elif self.info:
@@ -276,34 +369,55 @@ class DownloadTab(ctk.CTkFrame):
                 labels = ["★ Máxima disponible"]
             self.quality_map = {}
         else:
-            self.mp4_lbl.pack(side="left")
+            self.mp4_lbl.pack(side="left", padx=(12, 0))
             opts = self.info.video_options if self.info and self.info.video_options else [
                 dl.QualityOption("★ Máxima disponible", "bestvideo+bestaudio/best")]
             self.quality_map = {o.label: o.selector for o in opts}
             labels = list(self.quality_map)
         self.quality_menu.configure(values=labels)
-        self.quality_menu.set(labels[0])    # preselecciona la máxima
+        self.quality_menu.set(labels[0])
 
-        # visibilidad de opciones según motor/modo
         self.subs_menu.pack_forget()
         self.thumb_chk.pack_forget()
         if not audio and not spotify:
-            self.subs_menu.pack(side="left")
+            self.subs_menu.pack(side="left", padx=(0, 12))
         if not spotify:
-            self.thumb_chk.pack(side="left", padx=12)
-        for key in ("extra", "pl", "trim"):
-            show = not spotify
-            for w in self._rows[key]:
-                (w.grid if show else w.grid_remove)()
-        self.on_requirements_changed()
+            self.thumb_chk.pack(side="left")
+
+        if spotify:
+            self.adv_toggle.grid_remove()
+            self.adv_frame.grid_remove()
+        else:
+            self.adv_toggle.grid()
+            if self.advanced_visible:
+                self.adv_frame.grid(row=3, column=0, columnspan=2, padx=12, pady=(0, 12), sticky="ew")
+        self.on_state_changed()
 
     def on_requirements_changed(self) -> None:
+        self.on_state_changed()
+
+    def on_state_changed(self) -> None:
         t = self.app.tools
-        ok = (bool(self.engine) and not self.app.installing and bool(t.get("ffmpeg"))
-              and bool(t.get(self.engine or "yt-dlp")))
-        self.dl_btn.configure(state="normal" if ok else "disabled")
+        locked = self.analyzing or self.app.installing
+        spotify = self.engine == dl.ENGINE_SPOTDL
+
+        self.mode_btn.configure(state="disabled" if (locked or spotify) else "normal")
+        ctrl_state = "disabled" if locked else "normal"
+        self.quality_menu.configure(state=ctrl_state)
+        self.fmt_menu.configure(state=ctrl_state)
+        self.aq_menu.configure(state=ctrl_state)
+
+        ready = (bool(self.engine) and not locked and bool(t.get("ffmpeg"))
+                 and bool(t.get(self.engine or "yt-dlp")))
+        if self.analyzing:
+            self.dl_btn.configure(text="Analizando enlace…", state="disabled")
+        elif self.app.queue.is_busy():
+            self.dl_btn.configure(text="Añadir a la cola", state="normal" if ready else "disabled")
+        else:
+            self.dl_btn.configure(text="Descargar", state="normal" if ready else "disabled")
+
         if self.engine == dl.ENGINE_YTDLP and t.get("yt-dlp") and not self.info and not self.debounce_id \
-                and self.info_lbl.cget("text") == "Instala yt-dlp para analizar la URL.":
+                and not self.analyzing and "Instala yt-dlp" in self.info_lbl.cget("text"):
             self._schedule_analysis()
 
     # ---------------------------------------------------------------------- carpeta
@@ -338,12 +452,12 @@ class DownloadTab(ctk.CTkFrame):
             trim_start=self.trim_start.get().strip(), trim_end=self.trim_end.get().strip())
 
     def add_to_queue(self) -> None:
-        if not self.engine:
+        if not self.engine or self.analyzing or self.app.installing:
             return
         req = self.build_request()
         err = dl.validate_request(req)
         if err:
-            self.info_lbl.configure(text=f"⚠ {err}", text_color=RED)
+            self._set_preview(err, RED_SOFT)
             return
         self._save()
         title = (self.info.title if self.info and self.info.title else req.url)

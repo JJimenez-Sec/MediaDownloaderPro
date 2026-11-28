@@ -6,7 +6,7 @@ Desarrollado por **@JJimenez-Sec**.
 
 ## ✨ Aplicación de escritorio (v2.1) — carpeta [`app/`](app)
 
-- **Requisitos automáticos:** detecta `yt-dlp`, `ffmpeg` y `spotdl` (en `./bin` o en el `PATH`) y los instala con un clic. El `yt-dlp` descargado se verifica con SHA-256.
+- **Requisitos automáticos:** detecta `yt-dlp`, `ffmpeg` y `spotdl` (en `%LOCALAPPDATA%\MediaDownloaderPro\bin` en Windows, `~/Library/Application Support/MediaDownloaderPro/bin` en macOS, o en el `PATH`) y los instala con un clic sin ensuciar la carpeta del ejecutable. El `yt-dlp` descargado se verifica con SHA-256.
 - **Motor inteligente:** Spotify → `spotdl` (solo audio); cualquier otra web → `yt-dlp`.
 - **Máxima calidad preseleccionada:** analiza los formatos y propone resolución/fps/códec (vídeo) o bitrate/códec (audio).
 - **Cola de descargas** con progreso individual, cancelar y reintentar.

@@ -5,7 +5,7 @@ import json
 import threading
 from datetime import datetime
 
-from .config import app_dir
+from .paths import history_file
 
 MAX_ENTRIES = 300
 
@@ -17,7 +17,7 @@ class History:
 
     @staticmethod
     def _file():
-        return app_dir() / "history.json"
+        return history_file()
 
     def _load(self) -> list[dict]:
         try:
@@ -29,7 +29,9 @@ class History:
 
     def _save(self) -> None:
         try:
-            with open(self._file(), "w", encoding="utf-8") as fh:
+            hf = self._file()
+            hf.parent.mkdir(parents=True, exist_ok=True)
+            with open(hf, "w", encoding="utf-8") as fh:
                 json.dump(self.entries, fh, indent=1, ensure_ascii=False)
         except OSError:
             pass
