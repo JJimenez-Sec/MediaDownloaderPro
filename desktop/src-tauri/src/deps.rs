@@ -10,9 +10,31 @@ use crate::{paths, util};
 
 pub const TOOLS: [&str; 3] = ["yt-dlp", "ffmpeg", "spotdl"];
 
+#[cfg(windows)]
 const YTDLP_URL: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
-const FFMPEG_URL: &str =
-    "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip";
+#[cfg(target_os = "macos")]
+const YTDLP_URL: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos";
+#[cfg(all(unix, not(target_os = "macos")))]
+const YTDLP_URL: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux";
+
+#[cfg(windows)]
+const FFMPEG_ZIPS: [(&str, &str); 1] = [(
+    "ffmpeg",
+    "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
+)];
+// macOS: builds estáticos, un zip por binario
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+const FFMPEG_ZIPS: [(&str, &str); 2] = [
+    ("ffmpeg", "https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffmpeg.zip"),
+    ("ffprobe", "https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffprobe.zip"),
+];
+#[cfg(all(target_os = "macos", not(target_arch = "aarch64")))]
+const FFMPEG_ZIPS: [(&str, &str); 2] = [
+    ("ffmpeg", "https://ffmpeg.martin-riedl.de/redirect/latest/macos/amd64/release/ffmpeg.zip"),
+    ("ffprobe", "https://ffmpeg.martin-riedl.de/redirect/latest/macos/amd64/release/ffprobe.zip"),
+];
+#[cfg(all(unix, not(target_os = "macos")))]
+const FFMPEG_ZIPS: [(&str, &str); 0] = [];
 const SPOTDL_API: &str = "https://api.github.com/repos/spotDL/spotify-downloader/releases/latest";
 const SPOTDL_WEB: &str = "https://github.com/spotDL/spotify-downloader/releases/latest";
 const UA: &str = "MediaDownloaderPro/3.0 (+https://github.com/JJimenez-Sec/MediaDownloaderPro)";
@@ -39,7 +61,16 @@ pub struct DepsProgress {
 }
 
 fn exe_name(tool: &str) -> String {
-    format!("{tool}.exe")
+    if cfg!(windows) { format!("{tool}.exe") } else { tool.to_string() }
+}
+
+/// Marca el binario como ejecutable (no-op en Windows).
+fn make_executable(_p: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(_p, std::fs::Permissions::from_mode(0o755));
+    }
 }
 
 /// Busca la herramienta en bin/ de la app y, si no, en el PATH del sistema.
@@ -48,7 +79,7 @@ pub fn find_tool(tool: &str) -> Option<PathBuf> {
     if local.is_file() {
         return Some(local);
     }
-    let path = std::env::var_os("PATH")?;
+    let path = util::env_path();
     std::env::split_paths(&path)
         .map(|d| d.join(exe_name(tool)))
         .find(|p| p.is_file())
@@ -153,7 +184,8 @@ async fn spotdl_url(client: &reqwest::Client) -> Result<String, String> {
             if let Some(assets) = json["assets"].as_array() {
                 let found = assets.iter().find_map(|a| {
                     let name = a["name"].as_str()?.to_lowercase();
-                    (name.starts_with("spotdl") && name.contains("win") && name.ends_with(".exe"))
+                    let suffix = if cfg!(windows) { "win32.exe" } else if cfg!(target_os = "macos") { "darwin" } else { "linux" };
+                    (name.starts_with("spotdl") && name.ends_with(suffix))
                         .then(|| a["browser_download_url"].as_str().map(String::from))
                         .flatten()
                 });
@@ -179,33 +211,40 @@ async fn spotdl_url(client: &reqwest::Client) -> Result<String, String> {
     if ver.is_empty() {
         return Err("No se pudo determinar la última versión de spotdl".into());
     }
+    let suffix = if cfg!(windows) { "win32.exe" } else if cfg!(target_os = "macos") { "darwin" } else { "linux" };
     Ok(format!(
-        "https://github.com/spotDL/spotify-downloader/releases/download/v{ver}/spotdl-{ver}-win32.exe"
+        "https://github.com/spotDL/spotify-downloader/releases/download/v{ver}/spotdl-{ver}-{suffix}"
     ))
 }
 
-fn extract_ffmpeg(zip_path: PathBuf, bin: PathBuf) -> Result<(), String> {
+/// Extrae del zip los ficheros cuyo nombre (sin carpetas) esté en `names`.
+fn extract_ffmpeg(zip_path: PathBuf, bin: PathBuf, names: Vec<String>) -> Result<(), String> {
     let file = std::fs::File::open(&zip_path).map_err(|e| e.to_string())?;
     let mut zip = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
     let mut found = 0;
     for i in 0..zip.len() {
         let mut entry = zip.by_index(i).map_err(|e| e.to_string())?;
         let name = entry.name().replace('\\', "/");
-        for exe in ["ffmpeg.exe", "ffprobe.exe"] {
-            if name.ends_with(&format!("/bin/{exe}")) {
+        if entry.is_dir() {
+            continue;
+        }
+        let file_name = name.rsplit('/').next().unwrap_or("").to_string();
+        for exe in names.iter().map(String::as_str) {
+            if file_name == exe {
                 let dest = bin.join(exe);
                 let tmp = bin.join(format!("{exe}.part"));
                 let mut out = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
                 std::io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
                 drop(out);
                 std::fs::rename(&tmp, &dest).map_err(|e| e.to_string())?;
+                make_executable(&dest);
                 found += 1;
             }
         }
     }
     let _ = std::fs::remove_file(&zip_path);
     if found == 0 {
-        return Err("El zip de ffmpeg no contiene ffmpeg.exe".into());
+        return Err("El zip de ffmpeg no contiene los binarios esperados".into());
     }
     Ok(())
 }
@@ -226,20 +265,36 @@ pub async fn install(app: &AppHandle, force: bool) -> Result<(), String> {
         util::log(app, "setup", &format!("Instalando {tool}…"));
         rep.emit(None, 0, 0, 0.0, &format!("Preparando {tool}…"));
         match *tool {
-            "yt-dlp" => download_file(&client, YTDLP_URL, &bin.join("yt-dlp.exe"), &rep).await?,
+            "yt-dlp" => {
+                let dest = bin.join(exe_name("yt-dlp"));
+                download_file(&client, YTDLP_URL, &dest, &rep).await?;
+                make_executable(&dest);
+            }
             "spotdl" => {
                 let url = spotdl_url(&client).await?;
                 util::log(app, "setup", &format!("spotdl: {url}"));
-                download_file(&client, &url, &bin.join("spotdl.exe"), &rep).await?;
+                let dest = bin.join(exe_name("spotdl"));
+                download_file(&client, &url, &dest, &rep).await?;
+                make_executable(&dest);
             }
             "ffmpeg" => {
-                let zip = bin.join("ffmpeg.zip");
-                download_file(&client, FFMPEG_URL, &zip, &rep).await?;
-                rep.emit(None, 0, 0, 0.0, "Extrayendo ffmpeg…");
-                let b = bin.clone();
-                tokio::task::spawn_blocking(move || extract_ffmpeg(zip, b))
-                    .await
-                    .map_err(|e| e.to_string())??;
+                if FFMPEG_ZIPS.is_empty() {
+                    return Err("En Linux instala ffmpeg con tu gestor de paquetes.".into());
+                }
+                for (name, url) in FFMPEG_ZIPS {
+                    let zip = bin.join(format!("{name}.zip"));
+                    download_file(&client, url, &zip, &rep).await?;
+                    rep.emit(None, 0, 0, 0.0, "Extrayendo ffmpeg…");
+                    let b = bin.clone();
+                    let wanted = if cfg!(windows) {
+                        vec!["ffmpeg.exe".to_string(), "ffprobe.exe".to_string()]
+                    } else {
+                        vec![name.to_string()]
+                    };
+                    tokio::task::spawn_blocking(move || extract_ffmpeg(zip, b, wanted))
+                        .await
+                        .map_err(|e| e.to_string())??;
+                }
             }
             _ => {}
         }

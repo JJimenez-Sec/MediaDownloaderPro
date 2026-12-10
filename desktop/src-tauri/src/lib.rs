@@ -67,14 +67,32 @@ fn cancel_download(state: State<'_, AppState>) {
 /// Abre una carpeta, o selecciona el archivo en el Explorador si se pasa `file`.
 #[tauri::command]
 fn open_folder(dir: String, file: Option<String>) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
-    let mut cmd = std::process::Command::new("explorer.exe");
-    match file.filter(|f| std::path::Path::new(f).exists()) {
-        Some(f) => cmd.raw_arg(format!("/select,\"{}\"", f.replace('/', "\\"))),
-        None => {
-            let _ = std::fs::create_dir_all(&dir);
-            cmd.arg(dir.replace('/', "\\"))
-        }
+    let file = file.filter(|f| std::path::Path::new(f).exists());
+    let _ = std::fs::create_dir_all(&dir);
+    #[cfg(windows)]
+    let mut cmd = {
+        use std::os::windows::process::CommandExt;
+        let mut c = std::process::Command::new("explorer.exe");
+        match &file {
+            Some(f) => c.raw_arg(format!("/select,\"{}\"", f.replace('/', "\\"))),
+            None => c.arg(dir.replace('/', "\\")),
+        };
+        c
+    };
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("open");
+        match &file {
+            Some(f) => c.args(["-R", f.as_str()]),
+            None => c.arg(&dir),
+        };
+        c
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut cmd = {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(&dir);
+        c
     };
     cmd.spawn().map(|_| ()).map_err(|e| e.to_string())
 }

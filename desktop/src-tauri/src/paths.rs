@@ -1,13 +1,29 @@
-//! Rutas de datos de la app: %LOCALAPPDATA%\MediaDownloaderPro\{bin,logs,config.json}
+//! Rutas de datos de la app.
+//! - Windows: %LOCALAPPDATA%\MediaDownloaderPro\{bin,logs,config.json}
+//! - macOS:   ~/Library/Application Support/MediaDownloaderPro (logs en ~/Library/Logs)
+//! - Linux:   ~/.local/share/MediaDownloaderPro
 use std::path::PathBuf;
 
 pub const APP_NAME: &str = "MediaDownloaderPro";
 
-pub fn app_dir() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA")
+fn home() -> PathBuf {
+    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join("AppData").join("Local")))
-        .unwrap_or_else(std::env::temp_dir);
+        .unwrap_or_else(std::env::temp_dir)
+}
+
+pub fn app_dir() -> PathBuf {
+    let base = if cfg!(windows) {
+        std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home().join("AppData").join("Local"))
+    } else if cfg!(target_os = "macos") {
+        home().join("Library").join("Application Support")
+    } else {
+        std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home().join(".local").join("share"))
+    };
     base.join(APP_NAME)
 }
 
@@ -16,7 +32,11 @@ pub fn bin_dir() -> PathBuf {
 }
 
 pub fn logs_dir() -> PathBuf {
-    app_dir().join("logs")
+    if cfg!(target_os = "macos") {
+        home().join("Library").join("Logs").join(APP_NAME)
+    } else {
+        app_dir().join("logs")
+    }
 }
 
 pub fn config_file() -> PathBuf {
@@ -24,11 +44,7 @@ pub fn config_file() -> PathBuf {
 }
 
 pub fn default_output_dir() -> PathBuf {
-    std::env::var_os("USERPROFILE")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("Downloads")
-        .join(APP_NAME)
+    home().join("Downloads").join(APP_NAME)
 }
 
 pub fn ensure_dirs() {

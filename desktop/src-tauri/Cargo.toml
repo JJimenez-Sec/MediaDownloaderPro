@@ -1,6 +1,6 @@
 [package]
 name = "media-downloader-pro"
-version = "3.0.0"
+version = "3.0.1"
 description = "Media Downloader Pro - yt-dlp / spotdl con interfaz moderna"
 edition = "2021"
 
