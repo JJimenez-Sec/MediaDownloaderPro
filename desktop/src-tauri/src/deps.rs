@@ -279,7 +279,9 @@ pub async fn install(app: &AppHandle, force: bool) -> Result<(), String> {
             }
             "ffmpeg" => {
                 if FFMPEG_ZIPS.is_empty() {
-                    return Err("En Linux instala ffmpeg con tu gestor de paquetes.".into());
+                    // Linux: ffmpeg viene del gestor de paquetes (el .deb lo declara como dependencia)
+                    util::log(app, "setup", "ffmpeg no se instala automáticamente en Linux: sudo apt install ffmpeg");
+                    continue;
                 }
                 for (name, url) in FFMPEG_ZIPS {
                     let zip = bin.join(format!("{name}.zip"));
