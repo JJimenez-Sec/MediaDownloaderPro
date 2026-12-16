@@ -378,5 +378,144 @@ class Queue(unittest.TestCase):
         self.assertEqual(it3.status, qm.DONE)
 
 
+class Instagram(unittest.TestCase):
+    def test_url_helpers(self):
+        carousel = "https://www.instagram.com/p/DWWTnQqDQ0d/?img_index=2&gwpx=MW8wMHFjeHV2aG16NQ=="
+        self.assertTrue(d.is_instagram_url(carousel))
+        self.assertTrue(d.is_instagram_post(carousel))
+        self.assertEqual(d.instagram_img_index(carousel), 2)
+
+        user_post = "https://instagram.com/trending.estudio/p/DWWTnQqDQ0d/?img_index=3#frag"
+        self.assertTrue(d.is_instagram_url(user_post))
+        self.assertTrue(d.is_instagram_post(user_post))
+        self.assertEqual(d.instagram_img_index(user_post), 3)
+
+        tv = "https://www.instagram.com/tv/BkfuX9UB-eK/"
+        self.assertTrue(d.is_instagram_url(tv))
+        self.assertTrue(d.is_instagram_post(tv))
+        self.assertIsNone(d.instagram_img_index(tv))
+
+        reel = "https://www.instagram.com/reel/Chunk8-jurw/?img_index=0"
+        self.assertTrue(d.is_instagram_url(reel))
+        self.assertFalse(d.is_instagram_post(reel))
+        self.assertIsNone(d.instagram_img_index(reel))
+
+        spoofed = "https://evil-instagram.com/p/ABC/?img_index=2"
+        self.assertFalse(d.is_instagram_url(spoofed))
+        self.assertFalse(d.is_instagram_post(spoofed))
+        self.assertIsNone(d.instagram_img_index(spoofed))
+
+    def test_commands_instagram(self):
+        c_idx = d.build_ytdlp_cmd(
+            req(url="https://www.instagram.com/p/DWWTnQqDQ0d/?img_index=2&gwpx=abc"),
+            "yt-dlp", "ffmpeg",
+        )
+        self.assertEqual(c_idx[c_idx.index("--playlist-items") + 1], "2")
+        self.assertNotIn("--no-playlist", c_idx)
+        self.assertTrue(c_idx[c_idx.index("-o") + 1].endswith("%(title)s [%(id)s].%(ext)s"))
+
+        c_post = d.build_ytdlp_cmd(req(url="https://www.instagram.com/p/DWWTnQqDQ0d/"), "yt-dlp", None)
+        self.assertIn("--ignore-no-formats-error", c_post)
+        self.assertEqual(c_post[c_post.index("--match-filter") + 1], "format_id")
+        self.assertNotIn("--no-playlist", c_post)
+
+        c_all = d.build_ytdlp_cmd(
+            req(url="https://www.instagram.com/p/DWWTnQqDQ0d/", playlist_mode="all"),
+            "yt-dlp", None,
+        )
+        self.assertIn("--yes-playlist", c_all)
+        self.assertIn("--ignore-no-formats-error", c_all)
+        self.assertEqual(c_all[c_all.index("--match-filter") + 1], "format_id")
+
+        c_reel = d.build_ytdlp_cmd(req(url="https://www.instagram.com/reel/Chunk8-jurw/"), "yt-dlp", None)
+        self.assertIn("--no-playlist", c_reel)
+        self.assertTrue(c_reel[c_reel.index("-o") + 1].endswith("%(title)s [%(id)s].%(ext)s"))
+
+        c_custom = d.build_ytdlp_cmd(
+            req(url="https://www.instagram.com/p/DWWTnQqDQ0d/?img_index=2", template="%(uploader)s_%(title)s"),
+            "yt-dlp", None,
+        )
+        self.assertTrue(c_custom[c_custom.index("-o") + 1].endswith("%(uploader)s_%(title)s.%(ext)s"))
+
+    def test_parse_info_skips_photo_entries(self):
+        info = d.parse_info({
+            "_type": "playlist",
+            "title": "Post by trending.estudio",
+            "entries": [
+                {"id": "photo1", "title": "Photo 1", "formats": []},
+                {
+                    "id": "vid2",
+                    "title": "Video 2",
+                    "uploader": "trending.estudio",
+                    "thumbnail": "https://cdn.example/v2.jpg",
+                    "formats": Formats.FORMATS,
+                },
+            ],
+        })
+        self.assertEqual(info.thumbnail, "https://cdn.example/v2.jpg")
+        self.assertTrue(info.video_options[0].label.startswith("★ Máxima: 2160p"))
+
+    def test_classify_error_instagram(self):
+        tail = (
+            "[download] Downloading item 5 of 5\n"
+            "ERROR: [Instagram] DWWTjfyDXwF: No video formats found!; please report this issue\n"
+            "[download] Finished downloading playlist: Post by trending.estudio"
+        )
+        self.assertEqual(
+            d._classify_error(tail),
+            "Esta publicación o elemento no contiene vídeo (solo imagen).",
+        )
+
+        generic_tail = (
+            "[download] Downloading item 1 of 1\n"
+            "ERROR: fallo inesperado del extractor\n"
+            "[download] Finished downloading playlist: Post"
+        )
+        self.assertEqual(d._classify_error(generic_tail), "ERROR: fallo inesperado del extractor")
+        self.assertIn("iniciar sesión", d._classify_error("ERROR: [Instagram] empty media response"))
+
+    def test_analyze_instagram_flags_and_counts(self):
+        import json
+
+        fake_proc = mock.Mock(
+            returncode=0,
+            stderr="",
+            stdout=json.dumps({
+                "_type": "playlist",
+                "title": "Post by trending.estudio",
+                "entries": [
+                    {"id": "p1", "formats": []},
+                    {"id": "v2", "thumbnail": "https://cdn.example/v2.jpg", "formats": Formats.FORMATS},
+                    {"id": "v3", "formats": Formats.FORMATS},
+                ],
+            }),
+        )
+        with mock.patch.object(d, "find_tool", return_value="yt-dlp"), \
+                mock.patch.object(d.subprocess, "run", return_value=fake_proc) as run_mock:
+            info = d.analyze("https://www.instagram.com/p/DWWTnQqDQ0d/")
+        cmd = run_mock.call_args[0][0]
+        self.assertIn("--ignore-no-formats-error", cmd)
+        self.assertEqual(cmd[cmd.index("--playlist-end") + 1], "20")
+        self.assertTrue(info.is_playlist)
+        self.assertEqual(info.playlist_count, 2)
+
+        single_proc = mock.Mock(
+            returncode=0,
+            stderr="",
+            stdout=json.dumps({
+                "_type": "playlist",
+                "title": "Post by trending.estudio",
+                "entries": [{"id": "v2", "formats": Formats.FORMATS}],
+            }),
+        )
+        with mock.patch.object(d, "find_tool", return_value="yt-dlp"), \
+                mock.patch.object(d.subprocess, "run", return_value=single_proc) as run_mock2:
+            info2 = d.analyze("https://www.instagram.com/p/DWWTnQqDQ0d/?img_index=2&gwpx=abc")
+        cmd2 = run_mock2.call_args[0][0]
+        self.assertEqual(cmd2[cmd2.index("--playlist-items") + 1], "2")
+        self.assertFalse(info2.is_playlist)
+        self.assertEqual(info2.playlist_count, 0)
+
+
 if __name__ == "__main__":
     unittest.main()

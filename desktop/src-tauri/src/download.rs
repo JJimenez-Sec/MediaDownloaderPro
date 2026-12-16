@@ -29,7 +29,7 @@ pub fn is_valid_url(url: &str) -> bool {
     !u.contains(' ') && host.contains('.') && !host.starts_with('.') && !host.ends_with('.')
 }
 
-pub fn detect_engine(url: &str) -> Option<&'static str> {
+fn url_host(url: &str) -> Option<String> {
     if !is_valid_url(url) {
         return None;
     }
@@ -42,11 +42,55 @@ pub fn detect_engine(url: &str) -> Option<&'static str> {
         .split(':')
         .next()?
         .to_lowercase();
+    Some(host)
+}
+
+pub fn detect_engine(url: &str) -> Option<&'static str> {
+    let host = url_host(url)?;
     if host == "open.spotify.com" || host.ends_with(".spotify.com") || host == "spotify.link" {
         Some(ENGINE_SPOTDL)
     } else {
         Some(ENGINE_YTDLP)
     }
+}
+
+pub fn is_instagram_url(url: &str) -> bool {
+    url_host(url).is_some_and(|h| h == "instagram.com" || h.ends_with(".instagram.com"))
+}
+
+pub fn is_instagram_post(url: &str) -> bool {
+    if !is_instagram_url(url) {
+        return false;
+    }
+    let Some(rest) = url.trim().split("://").nth(1) else {
+        return false;
+    };
+    let after_host = rest.split(['?', '#']).next().unwrap_or("");
+    let path = match after_host.find('/') {
+        Some(idx) => &after_host[idx..],
+        None => "",
+    };
+    path.contains("/p/") || path.contains("/tv/")
+}
+
+pub fn instagram_img_index(url: &str) -> Option<u32> {
+    if !is_instagram_url(url) {
+        return None;
+    }
+    let without_frag = url.trim().split('#').next().unwrap_or("");
+    let query = without_frag.split_once('?')?.1;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == "img_index" {
+                if let Ok(n) = v.parse::<u32>() {
+                    if n >= 1 {
+                        return Some(n);
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 // -------------------------------------------------------------------- análisis
@@ -164,7 +208,12 @@ pub fn parse_info(data: &Value) -> MediaInfo {
         let entries = data["entries"].as_array().cloned().unwrap_or_default();
         info.playlist_count = data["playlist_count"].as_u64().unwrap_or(entries.len() as u64);
         info.title = s(data, "title");
-        item = entries.into_iter().find(|e| !e.is_null()).unwrap_or(Value::Null);
+        item = entries
+            .iter()
+            .find(|e| !e.is_null() && e["formats"].as_array().is_some_and(|f| !f.is_empty()))
+            .or_else(|| entries.iter().find(|e| !e.is_null()))
+            .cloned()
+            .unwrap_or(Value::Null);
     } else {
         info.title = s(data, "title");
         item = data.clone();
@@ -199,6 +248,13 @@ fn classify_error(text: &str) -> String {
         ("http error 429", "Demasiadas peticiones (HTTP 429). Espera unos minutos."),
         ("getaddrinfo failed", "Sin conexión a Internet."),
         ("ffmpeg not found", "ffmpeg no está disponible."),
+        ("no video formats found", "Esta publicación o elemento no contiene vídeo (solo imagen)."),
+        ("no video in this post", "Esta publicación no contiene vídeo (solo imagen)."),
+        ("does not pass filter (format_id)", "Esta publicación o elemento no contiene vídeo (solo imagen)."),
+        ("empty media response", "Instagram bloqueó la respuesta o requiere iniciar sesión."),
+        ("redirected to the login page", "Instagram requiere iniciar sesión (límite anónimo alcanzado)."),
+        ("login required", "Este contenido requiere iniciar sesión."),
+        ("restricted video", "Vídeo restringido: requiere iniciar sesión."),
         ("geo", "Contenido no disponible en tu región."),
     ];
     for (k, msg) in table {
@@ -209,15 +265,39 @@ fn classify_error(text: &str) -> String {
     text.lines()
         .rev()
         .map(str::trim)
-        .find(|l| !l.is_empty())
+        .find(|l| l.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("error:")))
+        .or_else(|| text.lines().rev().map(str::trim).find(|l| !l.is_empty()))
         .map(|l| l.chars().take(300).collect())
         .unwrap_or_else(|| "Error desconocido.".into())
+}
+
+fn build_analyze_args(url: &str) -> Vec<String> {
+    let u = url.trim();
+    let mut args = vec![
+        "-J".into(),
+        "--no-warnings".into(),
+        "--encoding".into(),
+        "utf-8".into(),
+    ];
+    if let Some(idx) = instagram_img_index(u) {
+        args.extend(["--playlist-items".into(), idx.to_string()]);
+    } else if is_instagram_post(u) {
+        args.extend([
+            "--ignore-no-formats-error".into(),
+            "--playlist-end".into(),
+            "20".into(),
+        ]);
+    } else {
+        args.extend(["--playlist-items".into(), "1".into()]);
+    }
+    args.push(u.to_string());
+    args
 }
 
 pub async fn analyze(url: &str) -> Result<MediaInfo, String> {
     let ytdlp = find_tool("yt-dlp").ok_or("yt-dlp no está instalado.")?;
     let mut cmd = util::new_command(&ytdlp);
-    cmd.args(["-J", "--no-warnings", "--playlist-items", "1", "--encoding", "utf-8", url])
+    cmd.args(build_analyze_args(url))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let out = tokio::time::timeout(Duration::from_secs(120), cmd.output())
@@ -228,7 +308,38 @@ pub async fn analyze(url: &str) -> Result<MediaInfo, String> {
         return Err(classify_error(&String::from_utf8_lossy(&out.stderr)));
     }
     let data: Value = serde_json::from_slice(&out.stdout).map_err(|_| "Respuesta de yt-dlp no válida.".to_string())?;
-    Ok(parse_info(&data))
+    let mut info = parse_info(&data);
+    if is_instagram_post(url) {
+        if data["_type"] == "playlist" {
+            let video_count = data["entries"]
+                .as_array()
+                .map(|entries| {
+                    entries
+                        .iter()
+                        .filter(|e| !e.is_null() && e["formats"].as_array().is_some_and(|f| !f.is_empty()))
+                        .count()
+                })
+                .unwrap_or(0);
+            if video_count == 0 {
+                let msg = if instagram_img_index(url).is_some() {
+                    "No se encontró un vídeo en el elemento indicado de Instagram."
+                } else {
+                    "Esta publicación de Instagram no contiene vídeo (solo imágenes)."
+                };
+                return Err(msg.into());
+            }
+            if instagram_img_index(url).is_some() || video_count == 1 {
+                info.is_playlist = false;
+                info.playlist_count = 0;
+            } else {
+                info.is_playlist = true;
+                info.playlist_count = video_count as u64;
+            }
+        } else if !data["formats"].as_array().is_some_and(|f| !f.is_empty()) {
+            return Err("Esta publicación de Instagram no contiene vídeo (solo imagen).".into());
+        }
+    }
+    Ok(info)
 }
 
 // -------------------------------------------------------------------- descarga
@@ -266,16 +377,35 @@ pub struct DownloadDone {
 }
 
 fn build_ytdlp_cmd(r: &DownloadRequest, ffmpeg: &std::path::Path) -> Vec<String> {
-    let out = PathBuf::from(&r.out_dir).join("%(title)s.%(ext)s");
+    let url = r.url.trim();
+    let template = if is_instagram_url(url) {
+        "%(title)s [%(id)s].%(ext)s"
+    } else {
+        "%(title)s.%(ext)s"
+    };
+    let out = PathBuf::from(&r.out_dir).join(template);
     let mut c: Vec<String> = [
         "--newline", "--color", "never", "--encoding", "utf-8", "--retries", "10",
-        "--fragment-retries", "10", "--concurrent-fragments", "4", "--no-playlist",
-        "--progress-template",
-        "download:[PROG]%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s",
+        "--fragment-retries", "10", "--concurrent-fragments", "4",
     ]
     .iter()
     .map(|s| s.to_string())
     .collect();
+    if let Some(idx) = instagram_img_index(url) {
+        c.extend(["--playlist-items".into(), idx.to_string()]);
+    } else if is_instagram_post(url) {
+        c.extend([
+            "--ignore-no-formats-error".into(),
+            "--match-filter".into(),
+            "format_id".into(),
+        ]);
+    } else {
+        c.push("--no-playlist".into());
+    }
+    c.extend([
+        "--progress-template".into(),
+        "download:[PROG]%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s".into(),
+    ]);
     c.extend(["-o".into(), out.to_string_lossy().into_owned()]);
     c.extend(["--ffmpeg-location".into(), ffmpeg.to_string_lossy().into_owned()]);
     if r.mode == "Video" {
@@ -295,7 +425,7 @@ fn build_ytdlp_cmd(r: &DownloadRequest, ffmpeg: &std::path::Path) -> Vec<String>
             c.extend(["--embed-thumbnail", "--convert-thumbnails", "jpg"].map(String::from));
         }
     }
-    c.push(r.url.clone());
+    c.push(url.to_string());
     c
 }
 
@@ -485,7 +615,16 @@ pub async fn run(app: AppHandle, r: DownloadRequest) {
     let spot_failed = engine == ENGINE_SPOTDL
         && done_n == 0
         && tail.iter().any(|t| t.to_lowercase().contains("error") || t.to_lowercase().contains("lookuperror"));
-    if !ok || spot_failed {
+    let ytdlp_no_video = engine == ENGINE_YTDLP
+        && ok
+        && filepath.is_empty()
+        && {
+            let low = tail_txt.to_lowercase();
+            low.contains("no video formats found")
+                || low.contains("no video in this post")
+                || low.contains("does not pass filter")
+        };
+    if !ok || spot_failed || ytdlp_no_video {
         return fail(&app, classify_error(&tail_txt));
     }
     util::log(&app, "app", "Descarga completada.");
@@ -494,3 +633,138 @@ pub async fn run(app: AppHandle, r: DownloadRequest) {
         DownloadDone { ok: true, cancelled: false, error: None, path: (!filepath.is_empty()).then_some(filepath), out_dir },
     );
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::path::Path;
+
+    fn req(url: &str) -> DownloadRequest {
+        DownloadRequest {
+            url: url.into(),
+            mode: "Video".into(),
+            audio_format: "MP3".into(),
+            video_selector: String::new(),
+            out_dir: "out".into(),
+            embed_thumbnail: true,
+        }
+    }
+
+    #[test]
+    fn test_instagram_url_helpers() {
+        let carousel = "https://www.instagram.com/p/DWWTnQqDQ0d/?img_index=2&gwpx=MW8wMHFjeHV2aG16NQ==";
+        assert!(is_instagram_url(carousel));
+        assert!(is_instagram_post(carousel));
+        assert_eq!(instagram_img_index(carousel), Some(2));
+
+        let user_post = "https://instagram.com/trending.estudio/p/DWWTnQqDQ0d/?img_index=3#frag";
+        assert!(is_instagram_url(user_post));
+        assert!(is_instagram_post(user_post));
+        assert_eq!(instagram_img_index(user_post), Some(3));
+
+        let tv = "https://www.instagram.com/tv/BkfuX9UB-eK/";
+        assert!(is_instagram_url(tv));
+        assert!(is_instagram_post(tv));
+        assert_eq!(instagram_img_index(tv), None);
+
+        let reel = "https://www.instagram.com/reel/Chunk8-jurw/?img_index=0";
+        assert!(is_instagram_url(reel));
+        assert!(!is_instagram_post(reel));
+        assert_eq!(instagram_img_index(reel), None);
+
+        let spoofed = "https://evil-instagram.com/p/ABC/?img_index=2";
+        assert!(!is_instagram_url(spoofed));
+        assert!(!is_instagram_post(spoofed));
+        assert_eq!(instagram_img_index(spoofed), None);
+    }
+
+    #[test]
+    fn test_build_analyze_args() {
+        let with_idx = build_analyze_args("https://www.instagram.com/p/DWWTnQqDQ0d/?img_index=2&gwpx=abc");
+        assert!(with_idx.windows(2).any(|w| w == ["--playlist-items", "2"]));
+        assert!(!with_idx.contains(&"--ignore-no-formats-error".to_string()));
+
+        let post_no_idx = build_analyze_args("https://www.instagram.com/p/DWWTnQqDQ0d/");
+        assert!(post_no_idx.contains(&"--ignore-no-formats-error".to_string()));
+        assert!(post_no_idx.windows(2).any(|w| w == ["--playlist-end", "20"]));
+
+        let yt = build_analyze_args("https://www.youtube.com/watch?v=123");
+        assert!(yt.windows(2).any(|w| w == ["--playlist-items", "1"]));
+        assert!(!yt.contains(&"--ignore-no-formats-error".to_string()));
+    }
+
+    #[test]
+    fn test_build_ytdlp_cmd_instagram_and_youtube() {
+        let ff = Path::new("ffmpeg");
+
+        let ig_idx = build_ytdlp_cmd(&req("https://www.instagram.com/p/DWWTnQqDQ0d/?img_index=2&gwpx=abc"), ff);
+        assert!(ig_idx.windows(2).any(|w| w == ["--playlist-items", "2"]));
+        assert!(!ig_idx.contains(&"--no-playlist".to_string()));
+        let o_pos = ig_idx.iter().position(|x| x == "-o").unwrap();
+        assert!(ig_idx[o_pos + 1].ends_with("%(title)s [%(id)s].%(ext)s"));
+
+        let ig_post = build_ytdlp_cmd(&req("https://www.instagram.com/p/DWWTnQqDQ0d/"), ff);
+        assert!(ig_post.contains(&"--ignore-no-formats-error".to_string()));
+        assert!(ig_post.windows(2).any(|w| w == ["--match-filter", "format_id"]));
+        assert!(!ig_post.contains(&"--no-playlist".to_string()));
+
+        let ig_reel = build_ytdlp_cmd(&req("https://www.instagram.com/reel/Chunk8-jurw/"), ff);
+        assert!(ig_reel.contains(&"--no-playlist".to_string()));
+        let o_reel = ig_reel.iter().position(|x| x == "-o").unwrap();
+        assert!(ig_reel[o_reel + 1].ends_with("%(title)s [%(id)s].%(ext)s"));
+
+        let yt = build_ytdlp_cmd(&req("https://www.youtube.com/watch?v=123"), ff);
+        assert!(yt.contains(&"--no-playlist".to_string()));
+        let o_yt = yt.iter().position(|x| x == "-o").unwrap();
+        assert!(yt[o_yt + 1].ends_with("%(title)s.%(ext)s"));
+    }
+
+    #[test]
+    fn test_parse_info_skips_photo_entries() {
+        let data = json!({
+            "_type": "playlist",
+            "title": "Post by trending.estudio",
+            "entries": [
+                {"id": "photo1", "title": "Photo 1", "formats": []},
+                {
+                    "id": "vid2",
+                    "title": "Video 2",
+                    "uploader": "trending.estudio",
+                    "thumbnail": "https://cdn.example/v2.jpg",
+                    "formats": [{"vcodec": "avc1.64", "acodec": "mp4a.40", "height": 1080, "fps": 30.0, "tbr": 2000.0}]
+                }
+            ]
+        });
+        let info = parse_info(&data);
+        assert_eq!(info.thumbnail, "https://cdn.example/v2.jpg");
+        assert!(info.video_options[0].label.starts_with("1080p"));
+    }
+
+    #[test]
+    fn test_classify_error_instagram_and_error_priority() {
+        let log = "\
+[download] Downloading item 5 of 5\n\
+ERROR: [Instagram] DWWTjfyDXwF: No video formats found!; please report this issue\n\
+[download] Finished downloading playlist: Post by trending.estudio";
+        assert_eq!(
+            classify_error(log),
+            "Esta publicación o elemento no contiene vídeo (solo imagen)."
+        );
+
+        let generic_with_error = "\
+[download] Downloading item 1 of 1\n\
+ERROR: algo salió mal con el servidor\n\
+[download] Finished downloading playlist: Post";
+        assert_eq!(classify_error(generic_with_error), "ERROR: algo salió mal con el servidor");
+
+        let multibyte_short = "áé\nERROR: fallo";
+        assert_eq!(classify_error(multibyte_short), "ERROR: fallo");
+
+        assert_eq!(
+            classify_error("ERROR: [Instagram] empty media response"),
+            "Instagram bloqueó la respuesta o requiere iniciar sesión."
+        );
+    }
+}
+

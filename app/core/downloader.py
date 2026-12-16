@@ -11,7 +11,7 @@ import threading
 import urllib.request
 from dataclasses import dataclass, field
 from typing import Callable, Optional
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from .dependencies import UA, http_open, env_with_bin, find_tool
 
@@ -53,6 +53,33 @@ def detect_engine(url: str) -> Optional[str]:
     if host == "open.spotify.com" or host.endswith(".spotify.com") or host == "spotify.link":
         return ENGINE_SPOTDL
     return ENGINE_YTDLP
+
+
+def is_instagram_url(url: str) -> bool:
+    url = url.strip()
+    if not is_valid_url(url):
+        return False
+    host = urlparse(url).netloc.lower().split("@")[-1].split(":")[0]
+    return host == "instagram.com" or host.endswith(".instagram.com")
+
+
+def is_instagram_post(url: str) -> bool:
+    if not is_instagram_url(url):
+        return False
+    path = urlparse(url.strip()).path
+    return "/p/" in path or "/tv/" in path
+
+
+def instagram_img_index(url: str) -> Optional[int]:
+    if not is_instagram_url(url):
+        return None
+    vals = parse_qs(urlparse(url.strip()).query).get("img_index") or []
+    for v in vals:
+        if v.isdigit():
+            n = int(v)
+            if n >= 1:
+                return n
+    return None
 
 
 def fetch_bytes(url: str, timeout: int = 10, limit: int = 3_000_000) -> bytes:
@@ -103,7 +130,11 @@ def _classify_error(text: str) -> str:
         return "URL no soportada por yt-dlp."
     if "429" in low or "too many requests" in low:
         return "Demasiadas peticiones (HTTP 429). Espera un rato o usa cookies del navegador."
-    if any(k in low for k in ("private video", "sign in", "login required", "confirm your age")):
+    if any(k in low for k in ("no video formats found", "no video in this post",
+                              "does not pass filter (format_id)")):
+        return "Esta publicación o elemento no contiene vídeo (solo imagen)."
+    if any(k in low for k in ("private video", "sign in", "login required", "confirm your age",
+                              "empty media response", "redirected to the login page", "restricted video")):
         return "El contenido es privado o requiere iniciar sesión (prueba las cookies del navegador en Ajustes)."
     if "video unavailable" in low or "not available" in low:
         return "El contenido no está disponible."
@@ -111,18 +142,30 @@ def _classify_error(text: str) -> str:
         return "No se encuentra ffmpeg."
     if "permission denied" in low or "access is denied" in low:
         return "Sin permisos para escribir en la carpeta de destino."
-    last = [ln for ln in text.strip().splitlines() if ln.strip()]
-    return last[-1][:300] if last else "Error desconocido."
+    lines = [ln.strip() for ln in text.strip().splitlines() if ln.strip()]
+    for ln in reversed(lines):
+        if ln.lower().startswith("error:"):
+            return ln[:300]
+    return lines[-1][:300] if lines else "Error desconocido."
 
 
 def analyze(url: str, cookies_browser: str = "") -> MediaInfo:
     ytdlp = find_tool("yt-dlp")
     if not ytdlp:
         raise DownloadError("yt-dlp no está disponible.")
-    cmd = [ytdlp, "-J", "--no-warnings", "--playlist-items", "1", "--encoding", "utf-8"]
+    u = url.strip()
+    cmd = [ytdlp, "-J", "--no-warnings", "--encoding", "utf-8"]
+    img_idx = instagram_img_index(u)
+    ig_post = is_instagram_post(u)
+    if img_idx is not None:
+        cmd += ["--playlist-items", str(img_idx)]
+    elif ig_post:
+        cmd += ["--ignore-no-formats-error", "--playlist-end", "20"]
+    else:
+        cmd += ["--playlist-items", "1"]
     if cookies_browser:
         cmd += ["--cookies-from-browser", cookies_browser]
-    cmd.append(url)
+    cmd.append(u)
     try:
         proc = subprocess.run(cmd, capture_output=True, timeout=120, env=env_with_bin(),
                               creationflags=CREATE_NO_WINDOW, encoding="utf-8", errors="replace")
@@ -136,7 +179,25 @@ def analyze(url: str, cookies_browser: str = "") -> MediaInfo:
         data = json.loads(proc.stdout)
     except ValueError as exc:
         raise DownloadError("Respuesta de yt-dlp no válida.") from exc
-    return parse_info(data)
+    info = parse_info(data)
+    if ig_post:
+        if data.get("_type") == "playlist":
+            entries = [e for e in (data.get("entries") or []) if e]
+            video_count = sum(1 for e in entries if e.get("formats"))
+            if video_count == 0:
+                msg = ("No se encontró un vídeo en el elemento indicado de Instagram."
+                       if img_idx is not None else
+                       "Esta publicación de Instagram no contiene vídeo (solo imágenes).")
+                raise DownloadError(msg)
+            if img_idx is not None or video_count == 1:
+                info.is_playlist = False
+                info.playlist_count = 0
+            else:
+                info.is_playlist = True
+                info.playlist_count = video_count
+        elif not data.get("formats"):
+            raise DownloadError("Esta publicación de Instagram no contiene vídeo (solo imagen).")
+    return info
 
 
 def parse_info(data: dict) -> MediaInfo:
@@ -146,7 +207,7 @@ def parse_info(data: dict) -> MediaInfo:
         info.playlist_count = data.get("playlist_count") or len(data.get("entries") or [])
         info.title = data.get("title") or ""
         entries = [e for e in (data.get("entries") or []) if e]
-        item = entries[0] if entries else {}
+        item = next((e for e in entries if e.get("formats")), entries[0] if entries else {})
     else:
         item = data
         info.title = data.get("title") or ""
@@ -338,9 +399,13 @@ def validate_request(r: DownloadRequest) -> Optional[str]:
 
 
 def build_ytdlp_cmd(r: DownloadRequest, exe: str, ffmpeg: Optional[str]) -> list[str]:
+    url = r.url.strip()
     template = r.template.strip() or "%(title)s.%(ext)s"
     if "%(ext)s" not in template:
         template += ".%(ext)s"
+    if (is_instagram_url(url) and "%(id)s" not in template
+            and "%(playlist_index)s" not in template and template == "%(title)s.%(ext)s"):
+        template = "%(title)s [%(id)s].%(ext)s"
     cmd = [exe, "--newline", "--color", "never", "--encoding", "utf-8",
            "--retries", "10", "--fragment-retries", "10", "--concurrent-fragments", "4",
            "--progress-template",
@@ -348,9 +413,20 @@ def build_ytdlp_cmd(r: DownloadRequest, exe: str, ffmpeg: Optional[str]) -> list
            "-o", os.path.join(r.out_dir, template)]
     if ffmpeg:
         cmd += ["--ffmpeg-location", ffmpeg]
-    cmd.append("--no-playlist" if r.playlist_mode == "single" else "--yes-playlist")
-    if r.playlist_mode == "all" and r.playlist_items:
-        cmd += ["--playlist-items", r.playlist_items.replace(" ", "")]
+    if r.playlist_mode == "single":
+        img_idx = instagram_img_index(url)
+        if img_idx is not None:
+            cmd += ["--playlist-items", str(img_idx)]
+        elif is_instagram_post(url):
+            cmd += ["--ignore-no-formats-error", "--match-filter", "format_id"]
+        else:
+            cmd.append("--no-playlist")
+    else:
+        cmd.append("--yes-playlist")
+        if r.playlist_items:
+            cmd += ["--playlist-items", r.playlist_items.replace(" ", "")]
+        if is_instagram_post(url):
+            cmd += ["--ignore-no-formats-error", "--match-filter", "format_id"]
     if r.cookies_browser:
         cmd += ["--cookies-from-browser", r.cookies_browser]
     if r.rate_limit:
@@ -378,7 +454,7 @@ def build_ytdlp_cmd(r: DownloadRequest, exe: str, ffmpeg: Optional[str]) -> list
         cmd += ["--embed-metadata"]
         if r.embed_thumbnail and fmt in THUMB_FORMATS:
             cmd += ["--embed-thumbnail", "--convert-thumbnails", "jpg"]
-    cmd.append(r.url)
+    cmd.append(url)
     return cmd
 
 
@@ -601,10 +677,14 @@ class Downloader:
 
         if self._cancelled.is_set():
             raise DownloadCancelled()
+        tail_txt = "\n".join(tail)
         if code != 0:
-            raise DownloadError(_classify_error("\n".join(tail)))
+            raise DownloadError(_classify_error(tail_txt))
+        if r.engine == ENGINE_YTDLP and not filepath and any(
+                k in tail_txt.lower() for k in ("no video formats found", "no video in this post", "does not pass filter")):
+            raise DownloadError(_classify_error(tail_txt))
         if r.engine == ENGINE_SPOTDL and spotdl_state["done"] == 0 and any(
                 "error" in t.lower() or "lookuperror" in t.lower() for t in tail):
-            raise DownloadError(_classify_error("\n".join(tail)))
+            raise DownloadError(_classify_error(tail_txt))
         return filepath
 
