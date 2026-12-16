@@ -1,4 +1,5 @@
 mod config;
+mod convert;
 mod deps;
 mod download;
 mod paths;
@@ -24,11 +25,29 @@ fn get_tools_status() -> Vec<deps::ToolStatus> {
 }
 
 #[tauri::command]
-async fn install_dependencies(app: AppHandle, state: State<'_, AppState>, force: Option<bool>) -> Result<(), String> {
+async fn get_tools_versions() -> std::collections::BTreeMap<String, Option<String>> {
+    deps::versions().await
+}
+
+#[tauri::command]
+fn get_bin_dir() -> String {
+    paths::bin_dir().to_string_lossy().into_owned()
+}
+
+#[tauri::command]
+async fn install_dependencies(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    force: Option<bool>,
+    tools: Option<Vec<String>>,
+) -> Result<(), String> {
+    if state.downloading.load(Ordering::SeqCst) || state.converting.load(Ordering::SeqCst) {
+        return Err("No puedes instalar o actualizar componentes mientras hay una tarea en curso.".into());
+    }
     if state.installing.swap(true, Ordering::SeqCst) {
         return Err("Ya hay una instalación en curso.".into());
     }
-    let res = deps::install(&app, force.unwrap_or(false)).await;
+    let res = deps::install(&app, force.unwrap_or(false), tools).await;
     state.installing.store(false, Ordering::SeqCst);
     if let Err(e) = &res {
         util::log(&app, "error", e);
@@ -60,6 +79,29 @@ fn start_download(app: AppHandle, state: State<'_, AppState>, req: download::Dow
 fn cancel_download(state: State<'_, AppState>) {
     if let Some(pid) = *state.pid.lock().unwrap() {
         state.cancelled.store(true, Ordering::SeqCst);
+        util::kill_tree(pid);
+    }
+}
+
+#[tauri::command]
+async fn probe_media(path: String) -> Result<convert::MediaFileInfo, String> {
+    convert::probe(&path).await
+}
+
+#[tauri::command]
+fn start_convert(app: AppHandle, state: State<'_, AppState>, req: convert::ConvertRequest) -> Result<(), String> {
+    if state.converting.swap(true, Ordering::SeqCst) {
+        return Err("Ya hay una conversión en curso.".into());
+    }
+    state.convert_cancelled.store(false, Ordering::SeqCst);
+    tauri::async_runtime::spawn(convert::run(app, req));
+    Ok(())
+}
+
+#[tauri::command]
+fn cancel_convert(state: State<'_, AppState>) {
+    if let Some(pid) = *state.convert_pid.lock().unwrap() {
+        state.convert_cancelled.store(true, Ordering::SeqCst);
         util::kill_tree(pid);
     }
 }
@@ -108,20 +150,29 @@ pub fn run() {
             get_config,
             save_config,
             get_tools_status,
+            get_tools_versions,
+            get_bin_dir,
             install_dependencies,
             detect_engine,
             analyze_url,
             start_download,
             cancel_download,
+            probe_media,
+            start_convert,
+            cancel_convert,
             open_folder,
         ])
         .on_window_event(|window, event| {
-            // Al cerrar, mata cualquier descarga en curso
+            // Al cerrar, mata cualquier descarga o conversión en curso
             if let tauri::WindowEvent::CloseRequested { .. } = event {
                 let st = window.state::<AppState>();
                 let pid = *st.pid.lock().unwrap();
                 if let Some(pid) = pid {
                     util::kill_tree(pid);
+                }
+                let cpid = *st.convert_pid.lock().unwrap();
+                if let Some(cpid) = cpid {
+                    util::kill_tree(cpid);
                 }
             }
         })

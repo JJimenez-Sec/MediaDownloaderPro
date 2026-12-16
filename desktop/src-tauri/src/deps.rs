@@ -1,7 +1,9 @@
 //! Detección e instalación automática de yt-dlp, ffmpeg y spotdl (sin Python ni pip).
 use futures_util::StreamExt;
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 use tokio::io::AsyncWriteExt;
@@ -44,6 +46,8 @@ pub struct ToolStatus {
     pub name: String,
     pub installed: bool,
     pub path: Option<String>,
+    pub managed: bool,
+    pub can_auto_install: bool,
 }
 
 #[derive(Serialize, Clone)]
@@ -62,6 +66,10 @@ pub struct DepsProgress {
 
 fn exe_name(tool: &str) -> String {
     if cfg!(windows) { format!("{tool}.exe") } else { tool.to_string() }
+}
+
+pub fn can_auto_install(tool: &str) -> bool {
+    tool != "ffmpeg" || !FFMPEG_ZIPS.is_empty()
 }
 
 /// Marca el binario como ejecutable (no-op en Windows).
@@ -86,17 +94,77 @@ pub fn find_tool(tool: &str) -> Option<PathBuf> {
 }
 
 pub fn status() -> Vec<ToolStatus> {
+    let bin = paths::bin_dir();
     TOOLS
         .iter()
         .map(|t| {
             let p = find_tool(t);
+            let managed = p.as_ref().is_some_and(|path| path.starts_with(&bin));
             ToolStatus {
                 name: (*t).to_string(),
                 installed: p.is_some(),
                 path: p.map(|p| p.to_string_lossy().into_owned()),
+                managed,
+                can_auto_install: can_auto_install(t),
             }
         })
         .collect()
+}
+
+fn parse_version(tool: &str, raw: &str) -> Option<String> {
+    let line = raw.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let v = match tool {
+        "ffmpeg" => {
+            let rest = line.strip_prefix("ffmpeg version ").unwrap_or(line);
+            rest.split_whitespace().next().unwrap_or("")
+        }
+        "spotdl" => {
+            let rest = if line.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("spotdl ")) {
+                &line[7..]
+            } else {
+                line
+            };
+            rest.split_whitespace().next().unwrap_or("")
+        }
+        _ => line,
+    };
+    let trimmed = v.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.chars().take(64).collect())
+    }
+}
+
+async fn tool_version(tool: &str) -> Option<String> {
+    let exe = find_tool(tool)?;
+    let arg = if tool == "ffmpeg" { "-version" } else { "--version" };
+    let mut cmd = util::new_command(&exe);
+    cmd.arg(arg).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let out = tokio::time::timeout(Duration::from_secs(15), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let raw = if stdout.trim().is_empty() {
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    } else {
+        stdout.into_owned()
+    };
+    parse_version(tool, &raw)
+}
+
+pub async fn versions() -> BTreeMap<String, Option<String>> {
+    let (ytdlp, ffmpeg, spotdl) = tokio::join!(
+        tool_version("yt-dlp"),
+        tool_version("ffmpeg"),
+        tool_version("spotdl"),
+    );
+    BTreeMap::from([
+        ("yt-dlp".to_string(), ytdlp),
+        ("ffmpeg".to_string(), ffmpeg),
+        ("spotdl".to_string(), spotdl),
+    ])
 }
 
 fn client() -> Result<reqwest::Client, String> {
@@ -139,6 +207,32 @@ impl Reporter<'_> {
     }
 }
 
+async fn replace_file_async(src: &Path, dst: &Path) -> Result<(), String> {
+    for attempt in 0..5 {
+        match tokio::fs::rename(src, dst).await {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && attempt < 4 => {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    unreachable!()
+}
+
+fn replace_file_sync(src: &Path, dst: &Path) -> Result<(), String> {
+    for attempt in 0..5 {
+        match std::fs::rename(src, dst) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && attempt < 4 => {
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    unreachable!()
+}
+
 /// Descarga en streaming por chunks, con porcentaje real (Content-Length), velocidad y ETA.
 async fn download_file(
     client: &reqwest::Client,
@@ -171,7 +265,7 @@ async fn download_file(
     }
     file.flush().await.map_err(|e| e.to_string())?;
     drop(file);
-    tokio::fs::rename(&part, dest).await.map_err(|e| e.to_string())?;
+    replace_file_async(&part, dest).await?;
     let speed = done as f64 / started.elapsed().as_secs_f64().max(0.001);
     rep.emit(Some(100.0), done, total.max(done), speed, &phase);
     Ok(())
@@ -236,7 +330,7 @@ fn extract_ffmpeg(zip_path: PathBuf, bin: PathBuf, names: Vec<String>) -> Result
                 let mut out = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
                 std::io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
                 drop(out);
-                std::fs::rename(&tmp, &dest).map_err(|e| e.to_string())?;
+                replace_file_sync(&tmp, &dest)?;
                 make_executable(&dest);
                 found += 1;
             }
@@ -249,20 +343,52 @@ fn extract_ffmpeg(zip_path: PathBuf, bin: PathBuf, names: Vec<String>) -> Result
     Ok(())
 }
 
-/// Instala las herramientas que falten (o todas si `force`).
-pub async fn install(app: &AppHandle, force: bool) -> Result<(), String> {
+fn select_targets<F, G>(
+    requested: Option<&[String]>,
+    force: bool,
+    is_installed: F,
+    auto_ok: G,
+) -> Result<Vec<&'static str>, String>
+where
+    F: Fn(&str) -> bool,
+    G: Fn(&str) -> bool,
+{
+    let candidates: Vec<&'static str> = match requested {
+        Some(list) if !list.is_empty() => TOOLS
+            .iter()
+            .copied()
+            .filter(|t| list.iter().any(|r| r.eq_ignore_ascii_case(t)))
+            .collect(),
+        _ => TOOLS.to_vec(),
+    };
+    if requested.is_some_and(|l| !l.is_empty())
+        && !candidates.is_empty()
+        && candidates.iter().all(|t| !auto_ok(t))
+    {
+        return Err("En Linux instala ffmpeg con tu gestor de paquetes (p. ej. sudo apt install ffmpeg).".into());
+    }
+    Ok(candidates
+        .into_iter()
+        .filter(|t| auto_ok(t) && (force || !is_installed(t)))
+        .collect())
+}
+
+/// Instala o actualiza las herramientas indicadas (o las que falten si `tools` es `None` y `!force`).
+pub async fn install(app: &AppHandle, force: bool, tools: Option<Vec<String>>) -> Result<(), String> {
     paths::ensure_dirs();
+    let targets = select_targets(
+        tools.as_deref(),
+        force,
+        |t| find_tool(t).is_some(),
+        can_auto_install,
+    )?;
     let client = client()?;
     let bin = paths::bin_dir();
-    let missing: Vec<&str> = TOOLS
-        .iter()
-        .copied()
-        .filter(|t| force || !bin.join(exe_name(t)).is_file() && find_tool(t).is_none())
-        .collect();
-    let count = missing.len().max(1);
-    for (index, tool) in missing.iter().enumerate() {
+    let count = targets.len().max(1);
+    for (index, tool) in targets.iter().enumerate() {
         let rep = Reporter { app, tool, index, count };
-        util::log(app, "setup", &format!("Instalando {tool}…"));
+        let action = if force { "Actualizando" } else { "Instalando" };
+        util::log(app, "setup", &format!("{action} {tool}…"));
         rep.emit(None, 0, 0, 0.0, &format!("Preparando {tool}…"));
         match *tool {
             "yt-dlp" => {
@@ -300,8 +426,9 @@ pub async fn install(app: &AppHandle, force: bool) -> Result<(), String> {
             }
             _ => {}
         }
-        rep.emit(Some(100.0), 0, 0, 0.0, &format!("{tool} instalado"));
-        util::log(app, "setup", &format!("{tool} instalado correctamente"));
+        let done_verb = if force { "actualizado" } else { "instalado" };
+        rep.emit(Some(100.0), 0, 0, 0.0, &format!("{tool} {done_verb}"));
+        util::log(app, "setup", &format!("{tool} {done_verb} correctamente"));
     }
     let _ = app.emit(
         "deps-progress",
@@ -317,4 +444,51 @@ pub async fn install(app: &AppHandle, force: bool) -> Result<(), String> {
         },
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_version() {
+        assert_eq!(parse_version("yt-dlp", "2026.12.12\n"), Some("2026.12.12".into()));
+        assert_eq!(
+            parse_version("ffmpeg", "ffmpeg version 7.1.1-essentials_build Copyright (c) 2000-2024\nbuilt with gcc\n"),
+            Some("7.1.1-essentials_build".into())
+        );
+        assert_eq!(parse_version("spotdl", "4.2.10\n"), Some("4.2.10".into()));
+        assert_eq!(parse_version("spotdl", "spotdl 4.2.10\n"), Some("4.2.10".into()));
+        assert_eq!(parse_version("yt-dlp", "   \n  "), None);
+        assert_eq!(parse_version("spotdl", "áé"), Some("áé".into()));
+    }
+
+    #[test]
+    fn test_select_targets() {
+        let missing_all = |_: &str| false;
+        let all_auto = |_: &str| true;
+        let linux_auto = |t: &str| t != "ffmpeg";
+
+        assert_eq!(
+            select_targets(None, false, missing_all, all_auto).unwrap(),
+            vec!["yt-dlp", "ffmpeg", "spotdl"]
+        );
+        assert_eq!(
+            select_targets(None, false, missing_all, linux_auto).unwrap(),
+            vec!["yt-dlp", "spotdl"]
+        );
+        assert_eq!(
+            select_targets(None, true, |_| true, all_auto).unwrap(),
+            vec!["yt-dlp", "ffmpeg", "spotdl"]
+        );
+        assert_eq!(
+            select_targets(Some(&["yt-dlp".into()]), true, |_| true, all_auto).unwrap(),
+            vec!["yt-dlp"]
+        );
+        assert_eq!(
+            select_targets(Some(&["yt-dlp".into()]), false, |t| t == "yt-dlp", all_auto).unwrap(),
+            Vec::<&str>::new()
+        );
+        assert!(select_targets(Some(&["ffmpeg".into()]), true, |_| false, linux_auto).is_err());
+    }
 }

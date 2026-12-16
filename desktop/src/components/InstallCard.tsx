@@ -8,33 +8,44 @@ interface Props {
   progress: DepsProgress | null;
   onInstall: () => void;
   error: string | null;
+  binDir?: string;
 }
 
-export function ToolPills({ tools }: { tools: ToolStatus[] }) {
-  return (
-    <div className="flex items-center gap-2">
-      {tools.map((t) => (
-        <div
-          key={t.name}
-          title={t.path ?? "No instalado"}
-          className={`flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors ${
-            t.installed
-              ? "border-emerald-400/20 bg-emerald-400/[0.07] text-emerald-300"
-              : "border-amber-400/25 bg-amber-400/[0.07] text-amber-300"
-          }`}
-        >
-          <span
-            className={`h-1.5 w-1.5 rounded-full ${t.installed ? "bg-emerald-400" : "bg-amber-400"}`}
-            style={t.installed ? undefined : { animation: "pulseDot 1.4s infinite" }}
-          />
-          {t.name}
-        </div>
-      ))}
+export function ToolPills({ tools, onClick }: { tools: ToolStatus[]; onClick?: () => void }) {
+  const pills = tools.map((t) => (
+    <div
+      key={t.name}
+      title={t.path ?? "No instalado"}
+      className={`flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+        t.installed
+          ? "border-emerald-400/20 bg-emerald-400/[0.07] text-emerald-300"
+          : "border-amber-400/25 bg-amber-400/[0.07] text-amber-300"
+      }`}
+    >
+      <span
+        className={`h-1.5 w-1.5 rounded-full ${t.installed ? "bg-emerald-400" : "bg-amber-400"}`}
+        style={t.installed ? undefined : { animation: "pulseDot 1.4s infinite" }}
+      />
+      {t.name}
     </div>
-  );
+  ));
+
+  if (onClick) {
+    return (
+      <button
+        type="button"
+        onClick={onClick}
+        title="Gestionar componentes"
+        className="flex items-center gap-2 rounded-full transition hover:brightness-110 active:scale-[.98]"
+      >
+        {pills}
+      </button>
+    );
+  }
+  return <div className="flex items-center gap-2">{pills}</div>;
 }
 
-export default function InstallCard({ tools, installing, progress, onInstall, error }: Props) {
+export default function InstallCard({ tools, installing, progress, onInstall, error, binDir }: Props) {
   const missing = tools.filter((t) => !t.installed).map((t) => t.name);
   if (missing.length === 0 && !installing) return null;
 
@@ -54,7 +65,9 @@ export default function InstallCard({ tools, installing, progress, onInstall, er
                 ? `${fmtBytes(progress.downloaded)} / ${fmtBytes(progress.total)}  ·  ${fmtBytes(progress.speed)}/s${
                     progress.eta != null ? `  ·  ETA ${fmtEta(progress.eta)}` : ""
                   }`
-                : "Descargando en %LOCALAPPDATA%\\MediaDownloaderPro\\bin"
+                : binDir
+                  ? `Descargando en ${binDir}`
+                  : "Descargando componentes…"
               : `Se instalarán automáticamente: ${missing.join(", ")}`}
           </div>
         </div>

@@ -16,6 +16,8 @@ export interface ToolStatus {
   name: string;
   installed: boolean;
   path: string | null;
+  managed: boolean;
+  can_auto_install: boolean;
 }
 
 export interface DepsProgress {
@@ -77,15 +79,65 @@ export interface LogLine {
   line: string;
 }
 
+export type VideoConvertFormat = "MP4" | "MKV" | "WEBM" | "MOV" | "AVI" | "GIF";
+export type AudioConvertFormat = "MP3" | "WAV" | "FLAC" | "M4A" | "OPUS" | "OGG";
+export type VideoQuality = "high" | "medium" | "low" | "copy";
+export type VideoResolution = "" | "1080" | "720" | "480";
+export type AudioBitrate = "320k" | "192k" | "128k";
+
+export interface MediaFileInfo {
+  path: string;
+  name: string;
+  size: number;
+  duration: number | null;
+  video_codec: string;
+  audio_codec: string;
+  width: number | null;
+  height: number | null;
+  has_video: boolean;
+  has_audio: boolean;
+}
+
+export interface ConvertRequest {
+  input_path: string;
+  out_dir: string;
+  mode: Mode;
+  format: string;
+  video_quality: VideoQuality;
+  video_resolution: VideoResolution;
+  audio_bitrate: AudioBitrate;
+}
+
+export interface ConvertProgress {
+  percent: number | null;
+  speed: string;
+  eta: string;
+  phase: string;
+}
+
+export interface ConvertDone {
+  ok: boolean;
+  cancelled: boolean;
+  error: string | null;
+  path: string | null;
+  out_dir: string;
+}
+
 export const api = {
   getConfig: () => invoke<Config>("get_config"),
   saveConfig: (cfg: Config) => invoke<void>("save_config", { cfg }),
   toolsStatus: () => invoke<ToolStatus[]>("get_tools_status"),
-  install: (force = false) => invoke<void>("install_dependencies", { force }),
+  toolsVersions: () => invoke<Record<string, string | null>>("get_tools_versions"),
+  binDir: () => invoke<string>("get_bin_dir"),
+  install: (force = false, tools?: string[]) =>
+    invoke<void>("install_dependencies", { force, tools: tools ?? null }),
   detectEngine: (url: string) => invoke<Engine | null>("detect_engine", { url }),
   analyze: (url: string) => invoke<MediaInfo>("analyze_url", { url }),
   start: (req: DownloadRequest) => invoke<void>("start_download", { req }),
   cancel: () => invoke<void>("cancel_download"),
+  probeMedia: (path: string) => invoke<MediaFileInfo>("probe_media", { path }),
+  startConvert: (req: ConvertRequest) => invoke<void>("start_convert", { req }),
+  cancelConvert: () => invoke<void>("cancel_convert"),
   openFolder: (dir: string, file?: string | null) =>
     invoke<void>("open_folder", { dir, file: file ?? null }),
 };
@@ -94,6 +146,9 @@ export const on = <T,>(event: string, cb: (p: T) => void): Promise<UnlistenFn> =
   listen<T>(event, (e) => cb(e.payload));
 
 export const AUDIO_FORMATS = ["MP3", "FLAC", "M4A", "OPUS", "WAV"] as const;
+export const CONVERT_VIDEO_FORMATS: readonly VideoConvertFormat[] = ["MP4", "MKV", "WEBM", "MOV", "AVI", "GIF"];
+export const CONVERT_AUDIO_FORMATS: readonly AudioConvertFormat[] = ["MP3", "WAV", "FLAC", "M4A", "OPUS", "OGG"];
+export const COPY_COMPATIBLE_FORMATS = new Set<string>(["MP4", "MKV", "MOV"]);
 
 export function fmtBytes(n: number): string {
   if (n < 1024) return `${n} B`;

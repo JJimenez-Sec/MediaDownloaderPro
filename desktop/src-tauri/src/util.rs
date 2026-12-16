@@ -13,6 +13,9 @@ pub struct AppState {
     pub downloading: AtomicBool,
     pub cancelled: AtomicBool,
     pub pid: Mutex<Option<u32>>,
+    pub converting: AtomicBool,
+    pub convert_cancelled: AtomicBool,
+    pub convert_pid: Mutex<Option<u32>>,
 }
 
 #[derive(Serialize, Clone)]
